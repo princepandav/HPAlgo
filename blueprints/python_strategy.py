@@ -474,11 +474,29 @@ def verify_strategy_ownership(strategy_id, user_id, return_config=False):
 
     # Check ownership - allow access if user_id matches or if strategy has no owner (legacy)
     strategy_owner = config.get("user_id")
-    if strategy_owner and strategy_owner != user_id:
-        return False, (
-            jsonify({"status": "error", "message": "Unauthorized access to strategy"}),
-            403,
+    if strategy_owner:
+        # Direct check (handles exact match or string equality)
+        is_owner = (
+            strategy_owner == user_id
+            or str(strategy_owner).strip().lower() == str(user_id).strip().lower()
         )
+        if not is_owner:
+            try:
+                from database.user_db import find_user_by_exact_username
+
+                user_obj = find_user_by_exact_username(str(user_id))
+                if user_obj:
+                    # Admins have full access, or match numeric user ID with username
+                    if getattr(user_obj, "is_admin", False) or str(strategy_owner) == str(user_obj.id):
+                        is_owner = True
+            except Exception as e:
+                logger.debug(f"Error checking user ownership resolution: {e}")
+
+        if not is_owner:
+            return False, (
+                jsonify({"status": "error", "message": "Unauthorized access to strategy"}),
+                403,
+            )
 
     if return_config:
         return True, config
