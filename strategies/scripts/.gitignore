@@ -20,3 +20,8 @@ __pycache__/
 
 # Keep the directory but ignore contents
 # This ensures the scripts folder exists in git but user strategies are not tracked
+
+# Keep proprietary institutional strategy packages
+!nifty_dual_engine/
+!nifty_dual_engine/**
+!nifty_dual_engine_strategy.py

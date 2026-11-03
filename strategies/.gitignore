@@ -28,6 +28,9 @@ strategy_env.json
 
 # Uploaded strategy scripts
 scripts/*.py
+!scripts/nifty_dual_engine_strategy.py
+!scripts/nifty_dual_engine/
+!scripts/nifty_dual_engine/**
 
 # Custom chart indicators written by the user (see indicators/.gitignore)
 indicators/*.js

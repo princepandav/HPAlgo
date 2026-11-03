@@ -34,7 +34,7 @@ if __name__ == "__main__":
     _debug = os.getenv("FLASK_DEBUG", "False").lower() in ("true", "1", "t")
     _is_reloader_parent = _debug and os.environ.get("WERKZEUG_RUN_MAIN") != "true"
     if not _is_reloader_parent:
-        print("\033[93mStarting OpenAlgo...\033[0m", flush=True)
+        print("\033[93mStarting HPAlgo...\033[0m", flush=True)
 
 import mimetypes
 
@@ -1116,7 +1116,7 @@ start_websocket_proxy(app)
 from utils.shutdown import start_drain_watcher
 
 start_drain_watcher()
-
+ 
 # Start Flask development server with SocketIO support if directly executed
 if __name__ == "__main__":
     host_ip = os.getenv("FLASK_HOST_IP", "127.0.0.1")
@@ -1213,7 +1213,7 @@ if __name__ == "__main__":
         def _vl(t):
             return len(_ae.sub("", t))
 
-        _t = f" OpenAlgo v{_ver} "
+        _t = f" HPAlgo v{_ver} "
         _sl = "Your Personal Algo Trading Platform"
         _samps = [
             "",
