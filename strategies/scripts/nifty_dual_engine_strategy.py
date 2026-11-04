@@ -35,6 +35,11 @@ from nifty_dual_engine.runner import NiftyDualEngineRunner
 
 
 def main():
+    # Suppress verbose httpx request polling logs
+    import logging
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("httpcore").setLevel(logging.WARNING)
+
     print("=" * 70, flush=True)
     print("HP ALGO: NIFTY QUANTITATIVE DUAL-ENGINE (VERSION 3.0)", flush=True)
     print("Author & Lead Quant: Prince Pandav", flush=True)

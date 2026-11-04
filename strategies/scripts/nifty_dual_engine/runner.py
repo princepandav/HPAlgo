@@ -499,6 +499,7 @@ class NiftyDualEngineRunner:
         self.reset_daily_session()
 
         last_3m_minute = -1
+        last_heartbeat_sec = -1
 
         while self.is_running:
             try:
@@ -538,6 +539,17 @@ class NiftyDualEngineRunner:
                 # 1-Minute Retest Sweep Scanning (if not in trade)
                 elif cur_t >= self.config.trading_start_time and cur_t <= self.config.trading_end_time:
                     spot_q = self.data_feed.get_spot_quote()
+
+                    # Periodic engine pulse (every 30s) so operator sees live state cleanly
+                    if now.second % 30 == 0 and now.second != last_heartbeat_sec:
+                        last_heartbeat_sec = now.second
+                        regime = self.futures_engine.get_recent_regimes(1)
+                        regime_str = regime[0] if regime else "NEUTRAL"
+                        logger.info(
+                            f"[PULSE {now.strftime('%H:%M:%S')}] Spot={spot_q.get('ltp', 0.0):.2f} "
+                            f"| Futures Regime={regime_str} | Anchors Tracked={len(self.sweep_engine.anchors)} | Scanning..."
+                        )
+
                     signal = self.evaluate_1m_retest_sweeps(
                         timestamp=now,
                         spot_1m_open=spot_q["open"],
