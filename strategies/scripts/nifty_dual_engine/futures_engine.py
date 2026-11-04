@@ -94,19 +94,22 @@ class FuturesPriceOIEngine:
     def is_support_qualified(self, regime: str) -> bool:
         """
         State Qualification Logic:
-        A support level is valid ONLY if the market is in Long Buildup or Short Covering.
-        If the market is in Long Unwinding, support is a 'Collapsing Floor' and is VETOED.
+        A support level is valid if NOT in Long Unwinding (Collapsing Floor).
+        Short Buildup (retail shorting breakdown) and Long Buildup (institutional accumulation)
+        provide strong liquidity fuel for trapped reversals.
         """
         if regime == "LONG_UNWINDING":
-            return False  # Strict Veto: Trapped bulls exiting guarantees support breakdown
-        return regime in ("LONG_BUILDUP", "SHORT_COVERING", "NEUTRAL")
+            return False  # Strict Veto: Trapped bulls liquidating guarantees support collapse
+        return True
 
     def is_resistance_qualified(self, regime: str) -> bool:
         """
-        A resistance level is valid ONLY if the market is in Short Buildup or Long Unwinding.
-        If in strong Long Buildup, aggressive institutional buyers will blow through resistance.
+        A resistance level is valid if NOT in Short Covering (aggressive short squeeze blowing through ceiling).
+        Long Buildup (trapped breakout buyers) and Short Buildup (institutional distribution) qualify.
         """
-        return regime in ("SHORT_BUILDUP", "LONG_UNWINDING", "NEUTRAL")
+        if regime == "SHORT_COVERING":
+            return False  # Strict Veto: Bears covering generates upward momentum through resistance
+        return True
 
     def get_recent_regimes(self, count: int = 5) -> List[str]:
         """Returns the list of recent quadrant classifications."""

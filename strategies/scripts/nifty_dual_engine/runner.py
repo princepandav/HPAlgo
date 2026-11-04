@@ -134,6 +134,25 @@ class NiftyDualEngineRunner:
         self.futures_engine.reset_session(opening_price=fut_q.get("ltp", 0.0), opening_oi=fut_q.get("oi", 0.0))
         logger.info(f"[+] Base Opening Futures Locked: Price={fut_q.get('ltp')}, OI={fut_q.get('oi')}")
 
+        # Mid-Session Warmup: If started after 09:30 AM, preload historical 3m bars to seed morning anchors
+        if now.time() > dt_time(9, 30):
+            try:
+                hist_df = self.data_feed.get_spot_candles(interval="3m", days_back=1)
+                if not hist_df.empty and "close" in hist_df.columns:
+                    logger.info(f"[*] Mid-Session Warmup: Scanning {len(hist_df)} historical 3m bars for morning anchors...")
+                    spot_ltp, chain = self.data_feed.get_option_chain(self.weekly_expiry, strike_count=10, with_greeks=True)
+                    for _, row in hist_df.iterrows():
+                        bar_t = pd.to_datetime(row.get("timestamp", now))
+                        if bar_t.date() == now.date():
+                            self.sweep_engine.update_3m_anchor_scan(
+                                bar_t.to_pydatetime() if hasattr(bar_t, "to_pydatetime") else bar_t,
+                                float(row["open"]), float(row["high"]), float(row["low"]), float(row["close"]),
+                                chain
+                            )
+                    logger.info(f"[+] Warmup Complete: {len(self.sweep_engine.anchors)} Anchors active and ready for retest sweeps.")
+            except Exception as e:
+                logger.warning(f"Could not warm up morning anchors from history: {e}")
+
     # --------------------------------------------------------------------------
     # Phase 2 to 5: 3-Minute Strategic Regime & Pivot Anchor Discovery
     # --------------------------------------------------------------------------
@@ -208,6 +227,20 @@ class NiftyDualEngineRunner:
             timestamp, self.day_state, spot_volume=spot_1m_volume
         )
         if not allowed:
+            if timestamp.minute % 5 == 0 and timestamp.second < 2:
+                logger.info(f"[SESSION FILTER] New entries paused: {reason}")
+            return None
+
+        # If zero anchors exist yet, no sweep is possible
+        if not self.sweep_engine.anchors:
+            return None
+
+        # Fast Proximity Filter: Only pull full option chain if spot price is near an anchor (+/- 30 pts)
+        is_near_anchor = any(
+            abs(spot_1m_close - a.s_past) <= 30.0 or abs(spot_1m_low - a.s_past) <= 20.0 or abs(spot_1m_high - a.s_past) <= 20.0
+            for a in self.sweep_engine.anchors.values() if a.active
+        )
+        if not is_near_anchor:
             return None
 
         # Fetch live chain
@@ -346,24 +379,39 @@ class NiftyDualEngineRunner:
         # Dispatch via OpenAlgo client if active
         if self.data_feed.client:
             try:
-                res = self.data_feed.client.optionsorder(
+                # Primary execution: direct placeorder on NFO for the specific analyzed contract
+                res = self.data_feed.client.placeorder(
                     strategy="NIFTY_DUAL_ENGINE",
-                    underlying=signal.underlying,
-                    exchange="NSE_INDEX",
-                    offset=offset,
-                    option_type=signal.option_type,
+                    symbol=symbol,
                     action="BUY",
+                    exchange="NFO",
                     quantity=total_qty,
-                    expiry_date=signal.expiry_date,
                     price_type="MARKET",
                     product="MIS"
                 )
                 if isinstance(res, dict) and res.get("status") == "success":
                     order_id = res.get("orderid", order_id)
-                    symbol = res.get("symbol", symbol)
-                    logger.info(f"[+] Order Filled Successfully on HP Algo / Dhan: OrderID={order_id}, Symbol={symbol}")
+                    logger.info(f"[+] Direct Option Order Filled on HP Algo / Dhan: OrderID={order_id}, Symbol={symbol}")
                 else:
-                    logger.warning(f"Order dispatch error: {res}")
+                    logger.warning(f"placeorder returned {res}. Falling back to optionsorder...")
+                    res = self.data_feed.client.optionsorder(
+                        strategy="NIFTY_DUAL_ENGINE",
+                        underlying=signal.underlying,
+                        exchange="NSE_INDEX",
+                        offset=offset,
+                        option_type=signal.option_type,
+                        action="BUY",
+                        quantity=total_qty,
+                        expiry_date=signal.expiry_date,
+                        price_type="MARKET",
+                        product="MIS"
+                    )
+                    if isinstance(res, dict) and res.get("status") == "success":
+                        order_id = res.get("orderid", order_id)
+                        symbol = res.get("symbol", symbol)
+                        logger.info(f"[+] Fallback optionsorder filled: OrderID={order_id}, Symbol={symbol}")
+                    else:
+                        logger.warning(f"Fallback optionsorder error: {res}")
             except Exception as e:
                 logger.error(f"Failed to place options order via API: {e}")
 

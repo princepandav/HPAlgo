@@ -57,7 +57,9 @@ class MultiStrikeClusterEngine:
         cluster_ce_cum_doi = 0.0
 
         for strike in cluster_strikes:
-            item = chain_by_strike.get(strike, {})
+            if strike not in chain_by_strike:
+                continue
+            item = chain_by_strike[strike]
             ce_data = item.get("ce", {}) or {}
             pe_data = item.get("pe", {}) or {}
 
@@ -142,7 +144,7 @@ class MultiStrikeClusterEngine:
                 return {"approved": False, "reason": "COLLAPSING_PUT_WALL: Put writers shedding open interest."}
             if c_pcr < 1.00 or atm_pcr < 0.95 or ce_cum_doi > (pe_cum_doi + 5000):
                 return {"approved": False, "reason": "CALL_WRITERS_OPPOSING: Strong call writing capping support."}
-            if pe_dom < 51.0 or pe_cum_doi <= 0:
+            if pe_dom < 45.0 or pe_cum_doi < -self.config.cluster_d_oi_tolerance:
                 return {"approved": False, "reason": "INSUFFICIENT_PE_DOMINANCE: Writers not defending floor."}
 
             conviction = "HIGH_PROBABILITY" if (c_pcr >= 1.20 and pe_dom >= 60.0) else "NORMAL_PROBABILITY"
@@ -154,7 +156,7 @@ class MultiStrikeClusterEngine:
                 return {"approved": False, "reason": "COLLAPSING_CALL_WALL: Call writers shedding open interest."}
             if c_pcr > 1.00 or atm_pcr > 1.05 or pe_cum_doi > (ce_cum_doi + 5000):
                 return {"approved": False, "reason": "PUT_WRITERS_OPPOSING: Strong put writing supporting price."}
-            if pe_dom > 49.0 or ce_cum_doi <= 0:
+            if pe_dom > 55.0 or ce_cum_doi < -self.config.cluster_d_oi_tolerance:
                 return {"approved": False, "reason": "INSUFFICIENT_CE_DOMINANCE: Writers not defending roof."}
 
             conviction = "HIGH_PROBABILITY" if (c_pcr <= 0.83 and pe_dom <= 40.0) else "NORMAL_PROBABILITY"

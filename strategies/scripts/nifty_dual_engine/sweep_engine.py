@@ -72,19 +72,23 @@ class RetestSweepEngine:
         anchor_key = f"{center['timestamp'].strftime('%H:%M')}_{pivot_strike}"
 
         # Resolve option premium high/low for this strike from option chain
-        p_high = 0.0
-        p_low = 0.0
-        oi_w = 0.0
-        oi_m = 0.0
+        ce_high = 0.0
+        ce_low = 0.0
+        ce_oi = 0.0
+        pe_high = 0.0
+        pe_low = 0.0
+        pe_oi = 0.0
 
         for item in option_chain:
             if float(item.get("strike", 0.0)) == pivot_strike:
-                # Store CE for resistance or PE for support
                 ce_data = item.get("ce", {}) or {}
                 pe_data = item.get("pe", {}) or {}
-                p_high = max(float(ce_data.get("high", 0.0)), float(pe_data.get("high", 0.0)), float(ce_data.get("ltp", 0.0)))
-                p_low = min(float(ce_data.get("low", 0.0)), float(pe_data.get("low", 0.0)), float(ce_data.get("ltp", 0.0)))
-                oi_w = float(ce_data.get("oi", 0.0)) + float(pe_data.get("oi", 0.0))
+                ce_high = float(ce_data.get("high", ce_data.get("ltp", 0.0)))
+                ce_low = float(ce_data.get("low", ce_data.get("ltp", 0.0)))
+                ce_oi = float(ce_data.get("oi", 0.0))
+                pe_high = float(pe_data.get("high", pe_data.get("ltp", 0.0)))
+                pe_low = float(pe_data.get("low", pe_data.get("ltp", 0.0)))
+                pe_oi = float(pe_data.get("oi", 0.0))
                 break
 
         # Swing High -> Resistance Anchor (Fortress for Puts)
@@ -94,10 +98,10 @@ class RetestSweepEngine:
                 zone_type="RESISTANCE",
                 tier="TIER_1_FORTRESS",
                 s_past=center["high"],
-                p_past_high=p_high if p_high > 0 else 150.0,
-                p_past_low=p_low,
+                p_past_high=pe_high if pe_high > 0 else 100.0,
+                p_past_low=pe_low,
                 t_past=center["timestamp"],
-                oi_w_past=oi_w,
+                oi_w_past=pe_oi,
                 active=True
             )
             self.anchors[anchor_key] = anchor
@@ -110,10 +114,10 @@ class RetestSweepEngine:
                 zone_type="SUPPORT",
                 tier="TIER_1_FORTRESS",
                 s_past=center["low"],
-                p_past_high=p_high if p_high > 0 else 150.0,
-                p_past_low=p_low,
+                p_past_high=ce_high if ce_high > 0 else 100.0,
+                p_past_low=ce_low,
                 t_past=center["timestamp"],
-                oi_w_past=oi_w,
+                oi_w_past=ce_oi,
                 active=True
             )
             self.anchors[anchor_key] = anchor
