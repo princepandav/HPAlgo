@@ -92,12 +92,13 @@ class DualEngineDataFeed:
                 if isinstance(res, dict) and res.get("status") == "success":
                     expiries = res.get("data", [])
                     if expiries:
-                        # Expiries are ordered chronologically e.g. ["05NOV26", "12NOV26", ...]
-                        self.cached_weekly_expiry = expiries[0]
+                        # Normalize expiries to clean DDMMMYY format (e.g. "09NOV26")
+                        clean_expiries = [str(e).replace("-", "").upper() for e in expiries]
+                        self.cached_weekly_expiry = clean_expiries[0]
                         # Monthly is typically the last expiry of the current month
-                        curr_month = expiries[0][2:5]
-                        month_expiries = [e for e in expiries if e[2:5] == curr_month]
-                        self.cached_monthly_expiry = month_expiries[-1] if month_expiries else expiries[-1]
+                        curr_month = clean_expiries[0][2:5]
+                        month_expiries = [e for e in clean_expiries if e[2:5] == curr_month]
+                        self.cached_monthly_expiry = month_expiries[-1] if month_expiries else clean_expiries[-1]
                         self.last_expiry_lookup_date = today
                         logger.info(f"Discovered Expiries: Weekly={self.cached_weekly_expiry}, Monthly={self.cached_monthly_expiry}")
                         return self.cached_weekly_expiry, self.cached_monthly_expiry
@@ -190,8 +191,26 @@ class DualEngineDataFeed:
         """
         if self.client:
             try:
-                # Query NIFTY-FUT or near-month futures symbol
-                res = self.client.quotes(symbol=f"{self.config.symbol}-FUT", exchange="NFO")
+                # Query near-month futures symbol (e.g., NIFTY23NOV26FUT)
+                _, monthly_exp = self.get_active_expiries()
+                fut_symbol = None
+                if monthly_exp:
+                    clean_m = str(monthly_exp).replace("-", "").upper()
+                    fut_symbol = f"{self.config.symbol}{clean_m}FUT"
+
+                if not fut_symbol:
+                    try:
+                        from services.option_symbol_service import find_near_month_futures
+                        fut_meta = find_near_month_futures(self.config.symbol, "NFO")
+                        if fut_meta:
+                            fut_symbol = fut_meta.get("symbol")
+                    except Exception:
+                        pass
+
+                if not fut_symbol:
+                    fut_symbol = f"{self.config.symbol}-FUT"
+
+                res = self.client.quotes(symbol=fut_symbol, exchange="NFO")
                 if isinstance(res, dict) and res.get("status") == "success":
                     data = res.get("data", res)
                     ltp = float(data.get("ltp", 0.0))
@@ -229,6 +248,9 @@ class DualEngineDataFeed:
         """
         if expiry is None:
             expiry, _ = self.get_active_expiries()
+
+        if expiry:
+            expiry = str(expiry).replace("-", "").upper()
 
         if self.client and expiry:
             try:

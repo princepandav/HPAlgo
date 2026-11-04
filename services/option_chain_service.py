@@ -157,7 +157,11 @@ def get_option_symbols_for_chain(
 
     # Convert expiry format for database lookup (DDMMMYY -> DD-MMM-YY)
     # e.g., "28FEB25" -> "28-FEB-25"
-    expiry_db_fmt = f"{expiry_date[:2]}-{expiry_date[2:5]}-{expiry_date[5:]}".upper()
+    expiry_clean = (expiry_date or "").replace("-", "").upper()
+    if len(expiry_clean) >= 7:
+        expiry_db_fmt = f"{expiry_clean[:2]}-{expiry_clean[2:5]}-{expiry_clean[5:]}".upper()
+    else:
+        expiry_db_fmt = expiry_clean
 
     for strike_info in strikes_with_labels:
         strike = strike_info["strike"]
@@ -195,8 +199,8 @@ def get_option_symbols_for_chain(
             pe_symbol = pe_record.symbol if pe_record else f"{base_symbol}-UNKNOWN-{strike_int}-PE"
         else:
             # Construct symbol names (Indian FNO format)
-            ce_symbol = construct_option_symbol(base_symbol, expiry_date, strike, "CE")
-            pe_symbol = construct_option_symbol(base_symbol, expiry_date, strike, "PE")
+            ce_symbol = construct_option_symbol(base_symbol, expiry_clean, strike, "CE")
+            pe_symbol = construct_option_symbol(base_symbol, expiry_clean, strike, "PE")
 
             # Query database for both CE and PE
             ce_record = (
@@ -355,7 +359,8 @@ def get_option_chain(
     try:
         # Step 1: Parse underlying symbol
         base_symbol, embedded_expiry = parse_underlying_symbol(underlying)
-        final_expiry = embedded_expiry or expiry_date
+        raw_expiry = embedded_expiry or expiry_date
+        final_expiry = (raw_expiry or "").replace("-", "").upper()
 
         if not final_expiry:
             return False, {"status": "error", "message": "Expiry date is required."}, 400

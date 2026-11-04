@@ -406,7 +406,8 @@ def construct_option_symbol(
     else:
         strike_str = str(strike)
 
-    option_symbol = f"{base_symbol}{expiry_date}{strike_str}{option_type.upper()}"
+    expiry_clean = (expiry_date or "").replace("-", "").upper()
+    option_symbol = f"{base_symbol}{expiry_clean}{strike_str}{option_type.upper()}"
     logger.info(f"Constructed option symbol: {option_symbol}")
     return option_symbol
 
@@ -474,9 +475,13 @@ def _query_available_strikes(
     base_symbol: str, expiry_date: str, option_type: str, exchange: str
 ) -> list:
     """Read the sorted strikes for one underlying, expiry and type from SymToken."""
+    expiry_clean = (expiry_date or "").replace("-", "").upper()
     # Convert expiry from DDMMMYY to DD-MMM-YY format used in database
     # e.g., "28OCT25" -> "28-OCT-25"
-    expiry_formatted = f"{expiry_date[:2]}-{expiry_date[2:5]}-{expiry_date[5:]}"
+    if len(expiry_clean) >= 7:
+        expiry_formatted = f"{expiry_clean[:2]}-{expiry_clean[2:5]}-{expiry_clean[5:]}"
+    else:
+        expiry_formatted = expiry_clean
 
     if exchange.upper() in CRYPTO_EXCHANGES:
         # CRYPTO canonical format: BTC28FEB2580000CE (Indian F&O-style, no dashes)
@@ -498,7 +503,7 @@ def _query_available_strikes(
 
     # Construct symbol pattern: BASE + EXPIRY (without hyphens) + % wildcard
     # e.g., "NIFTY" + "18NOV25" + "%" = "NIFTY18NOV25%"
-    expiry_no_hyphen = expiry_date.upper()  # Already in DDMMMYY format
+    expiry_no_hyphen = expiry_clean  # Clean DDMMMYY format
     symbol_pattern = f"{base_symbol}{expiry_no_hyphen}%{option_type.upper()}"
 
     # Query database for all strikes matching the criteria
@@ -543,9 +548,10 @@ def get_available_strikes(
     """
     try:
         # Normalize inputs for cache key
+        expiry_clean = (expiry_date or "").replace("-", "").upper()
         cache_key = (
             base_symbol.upper(),
-            expiry_date.upper(),
+            expiry_clean,
             option_type.upper(),
             exchange.upper(),
         )
