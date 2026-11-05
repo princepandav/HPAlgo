@@ -75,6 +75,32 @@ if not logger.handlers:
     logger.addHandler(handler)
     logger.setLevel(logging.INFO)
 
+# Suppress low-level HTTP client polling noise (silences httpx/httpcore from spamming console)
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
+logging.getLogger("urllib3").setLevel(logging.WARNING)
+
+
+class RealtimeCandle:
+    """Tracks running OHLC metrics for real-time tick-to-candle aggregation."""
+    def __init__(self, bar_start: datetime, open_price: float):
+        self.bar_start: datetime = bar_start
+        self.open: float = open_price
+        self.high: float = open_price
+        self.low: float = open_price
+        self.close: float = open_price
+        self.volume: float = 0.0
+        self.ticks: int = 1
+
+    def update(self, price: float, vol_delta: float = 0.0):
+        if price > self.high:
+            self.high = price
+        if price < self.low:
+            self.low = price
+        self.close = price
+        self.volume += vol_delta
+        self.ticks += 1
+
 
 class NiftyDualEngineRunner:
     """
@@ -99,6 +125,10 @@ class NiftyDualEngineRunner:
         self.completed_trades: List[TradeLogEntry] = []
         self.trade_counter: int = 0
         self.is_running: bool = False
+
+        # Real-time Candle Aggregators (ensures true 1m and 3m OHLC instead of daily extremes)
+        self.current_1m_candle: Optional[RealtimeCandle] = None
+        self.current_3m_candle: Optional[RealtimeCandle] = None
 
         # Weekly and Monthly Expiries
         self.weekly_expiry: Optional[str] = None
@@ -546,7 +576,6 @@ class NiftyDualEngineRunner:
         self.is_running = True
         self.reset_daily_session()
 
-        last_3m_minute = -1
         last_heartbeat_sec = -1
 
         while self.is_running:
@@ -559,20 +588,47 @@ class NiftyDualEngineRunner:
                     logger.info("[*] 15:30 EOD reached. Market session ended.")
                     break
 
-                # 3-Minute Strategic Regime Update
-                if now.minute % 3 == 0 and now.minute != last_3m_minute:
-                    last_3m_minute = now.minute
-                    spot_q = self.data_feed.get_spot_quote()
-                    self.process_3m_strategic_update(
-                        timestamp=now,
-                        spot_open=spot_q["open"],
-                        spot_high=spot_q["high"],
-                        spot_low=spot_q["low"],
-                        spot_close=spot_q["ltp"],
-                        spot_volume=spot_q["volume"]
-                    )
+                # Fetch real-time Spot Quote
+                spot_q = self.data_feed.get_spot_quote()
+                ltp = spot_q.get("ltp", 0.0)
+                if ltp <= 0.0:
+                    time.sleep(2.0)
+                    continue
 
-                # Intra-Trade Management (if in active trade)
+                # 1. Maintain Real-time 1-Minute Candle
+                m1_start = now.replace(second=0, microsecond=0)
+                if self.current_1m_candle is None:
+                    self.current_1m_candle = RealtimeCandle(m1_start, ltp)
+                elif self.current_1m_candle.bar_start != m1_start:
+                    self.current_1m_candle = RealtimeCandle(m1_start, ltp)
+                else:
+                    self.current_1m_candle.update(ltp)
+
+                # 2. Maintain Real-time 3-Minute Candle & Trigger 3M Strategic Regime on Completion
+                m3_val = (now.minute // 3) * 3
+                m3_start = now.replace(minute=m3_val, second=0, microsecond=0)
+                if self.current_3m_candle is None:
+                    self.current_3m_candle = RealtimeCandle(m3_start, ltp)
+                elif self.current_3m_candle.bar_start != m3_start:
+                    prev_3m = self.current_3m_candle
+                    logger.info(
+                        f"[3M BAR COMPLETED {prev_3m.bar_start.strftime('%H:%M')}] "
+                        f"O={prev_3m.open:.1f} H={prev_3m.high:.1f} L={prev_3m.low:.1f} C={prev_3m.close:.1f} "
+                        f"| Range={prev_3m.high - prev_3m.low:.1f} pts"
+                    )
+                    self.process_3m_strategic_update(
+                        timestamp=prev_3m.bar_start,
+                        spot_open=prev_3m.open,
+                        spot_high=prev_3m.high,
+                        spot_low=prev_3m.low,
+                        spot_close=prev_3m.close,
+                        spot_volume=prev_3m.volume
+                    )
+                    self.current_3m_candle = RealtimeCandle(m3_start, ltp)
+                else:
+                    self.current_3m_candle.update(ltp)
+
+                # 3. Intra-Trade Management (if in active trade)
                 if self.active_position and self.active_position.active:
                     spot_ltp, chain = self.data_feed.get_option_chain(self.weekly_expiry, strike_count=5)
                     chain_by_strike = {float(item.get("strike", 0.0)): item for item in chain}
@@ -584,9 +640,9 @@ class NiftyDualEngineRunner:
 
                     self.manage_active_trade(now, opt_ltp, opt_high, opt_low)
 
-                # 1-Minute Retest Sweep Scanning (if not in trade)
+                # 4. 1-Minute Retest Sweep Scanning (if not in trade)
                 elif cur_t >= self.config.trading_start_time and cur_t <= self.config.trading_end_time:
-                    spot_q = self.data_feed.get_spot_quote()
+                    c1 = self.current_1m_candle
 
                     # Periodic engine pulse (every 30s) so operator sees live state cleanly
                     if now.second % 30 == 0 and now.second != last_heartbeat_sec:
@@ -594,22 +650,23 @@ class NiftyDualEngineRunner:
                         regime = self.futures_engine.get_recent_regimes(1)
                         regime_str = regime[0] if regime else "NEUTRAL"
                         logger.info(
-                            f"[PULSE {now.strftime('%H:%M:%S')}] Spot={spot_q.get('ltp', 0.0):.2f} "
-                            f"| Futures Regime={regime_str} | Anchors Tracked={len(self.sweep_engine.anchors)} | Scanning..."
+                            f"[PULSE {now.strftime('%H:%M:%S')}] Spot={ltp:.2f} "
+                            f"| 1m=[O:{c1.open:.1f} H:{c1.high:.1f} L:{c1.low:.1f} C:{c1.close:.1f}] "
+                            f"| Futures={regime_str} | Anchors={len(self.sweep_engine.anchors)} | Scanning..."
                         )
 
                     signal = self.evaluate_1m_retest_sweeps(
                         timestamp=now,
-                        spot_1m_open=spot_q["open"],
-                        spot_1m_high=spot_q["high"],
-                        spot_1m_low=spot_q["low"],
-                        spot_1m_close=spot_q["ltp"],
-                        spot_1m_volume=spot_q["volume"]
+                        spot_1m_open=c1.open,
+                        spot_1m_high=c1.high,
+                        spot_1m_low=c1.low,
+                        spot_1m_close=c1.close,
+                        spot_1m_volume=c1.volume
                     )
                     if signal:
                         self.dispatch_entry_order(signal)
 
-                time.sleep(1.0)
+                time.sleep(2.0)
 
             except KeyboardInterrupt:
                 logger.info("[!] Manual termination requested. Shutting down runner...")

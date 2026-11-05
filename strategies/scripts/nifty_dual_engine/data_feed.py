@@ -133,20 +133,40 @@ class DualEngineDataFeed:
         """
         Fetches Spot NIFTY OHLCV historical candle data.
         Interval: '3m' for macro regime & anchor discovery; '1m' for retest sweeps.
+        Handles broker timeframe adaptation (e.g. Dhan only supports 1m, so 3m is resampled).
         """
         if self.client:
             try:
+                # Dhan and several brokers only support 1m, 5m natively. Use 1m and resample for 3m.
+                req_interval = "1m" if interval == "3m" else interval
                 end_date = datetime.now().strftime("%Y-%m-%d")
                 start_date = (datetime.now() - timedelta(days=days_back)).strftime("%Y-%m-%d")
                 df = self.client.history(
                     symbol=self.config.symbol,
                     exchange="NSE_INDEX",
-                    interval=interval,
+                    interval=req_interval,
                     start_date=start_date,
                     end_date=end_date
                 )
                 if isinstance(df, pd.DataFrame) and not df.empty:
                     df.columns = [c.lower() for c in df.columns]
+                    if interval == "3m" and req_interval == "1m":
+                        # Resample 1m bars to 3m bars
+                        ts_col = df["timestamp"]
+                        if pd.api.types.is_numeric_dtype(ts_col):
+                            df["dt"] = pd.to_datetime(ts_col, unit="s", errors="coerce")
+                        else:
+                            df["dt"] = pd.to_datetime(ts_col, errors="coerce")
+                        df = df.set_index("dt")
+                        df_3m = df.resample("3min").agg({
+                            "open": "first",
+                            "high": "max",
+                            "low": "min",
+                            "close": "last",
+                            "volume": "sum"
+                        }).dropna().reset_index()
+                        df_3m.rename(columns={"dt": "timestamp"}, inplace=True)
+                        return df_3m
                     return df
             except Exception as e:
                 logger.warning(f"Error fetching {interval} spot candles from API: {e}")
