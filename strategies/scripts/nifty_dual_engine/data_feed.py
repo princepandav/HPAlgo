@@ -149,7 +149,13 @@ class DualEngineDataFeed:
                     end_date=end_date
                 )
                 if isinstance(df, pd.DataFrame) and not df.empty:
-                    df.columns = [c.lower() for c in df.columns]
+                    df.columns = [str(c).lower() for c in df.columns]
+                    # OpenAlgo SDK sets 'timestamp' as DataFrame index. Ensure 'timestamp' is a regular column.
+                    if "timestamp" not in df.columns:
+                        df = df.reset_index()
+                        if "index" in df.columns and "timestamp" not in df.columns:
+                            df.rename(columns={"index": "timestamp"}, inplace=True)
+
                     if interval == "3m" and req_interval == "1m":
                         # Resample 1m bars to 3m bars
                         ts_col = df["timestamp"]

@@ -22,6 +22,7 @@ import logging
 import argparse
 from datetime import datetime, date, time as dt_time, timedelta
 from typing import Dict, Any, List, Optional
+import pandas as pd
 
 # Ensure package directory is in sys.path
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -172,10 +173,15 @@ class NiftyDualEngineRunner:
                     logger.info(f"[*] Mid-Session Warmup: Scanning {len(hist_df)} historical 3m bars for morning anchors...")
                     spot_ltp, chain = self.data_feed.get_option_chain(self.weekly_expiry, strike_count=10, with_greeks=True)
                     for _, row in hist_df.iterrows():
-                        bar_t = pd.to_datetime(row.get("timestamp", now))
+                        raw_t = row.get("timestamp") if "timestamp" in row else row.name
+                        bar_t = pd.to_datetime(raw_t)
+                        # Strip timezone if present so arithmetic against datetime.now() is timezone-naive
+                        if getattr(bar_t, "tzinfo", None) is not None:
+                            bar_t = bar_t.tz_localize(None)
                         if bar_t.date() == now.date():
+                            dt_val = bar_t.to_pydatetime() if hasattr(bar_t, "to_pydatetime") else bar_t
                             self.sweep_engine.update_3m_anchor_scan(
-                                bar_t.to_pydatetime() if hasattr(bar_t, "to_pydatetime") else bar_t,
+                                dt_val,
                                 float(row["open"]), float(row["high"]), float(row["low"]), float(row["close"]),
                                 chain
                             )
