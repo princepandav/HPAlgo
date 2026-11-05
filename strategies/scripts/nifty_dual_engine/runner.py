@@ -641,10 +641,22 @@ class NiftyDualEngineRunner:
                     curr_item = chain_by_strike.get(self.active_position.strike, {})
                     opt_data = curr_item.get(self.active_position.option_type.lower(), {}) if curr_item else {}
                     opt_ltp = float(opt_data.get("ltp", self.active_position.entry_price))
-                    opt_high = float(opt_data.get("high", opt_ltp))
-                    opt_low = float(opt_data.get("low", opt_ltp))
 
-                    self.manage_active_trade(now, opt_ltp, opt_high, opt_low)
+                    # Track running trade-lifetime high and low strictly SINCE trade entry
+                    # (Prevents pre-trade morning day-extremes from triggering premature false exits)
+                    if not hasattr(self.active_position, "trade_high"):
+                        self.active_position.trade_high = max(self.active_position.entry_price, opt_ltp)
+                        self.active_position.trade_low = min(self.active_position.entry_price, opt_ltp)
+                    else:
+                        self.active_position.trade_high = max(self.active_position.trade_high, opt_ltp)
+                        self.active_position.trade_low = min(self.active_position.trade_low, opt_ltp)
+
+                    self.manage_active_trade(
+                        now,
+                        current_ltp=opt_ltp,
+                        current_high=self.active_position.trade_high,
+                        current_low=self.active_position.trade_low
+                    )
 
                 # 4. 1-Minute Retest Sweep Scanning (if not in trade)
                 elif cur_t >= self.config.trading_start_time and cur_t <= self.config.trading_end_time:
