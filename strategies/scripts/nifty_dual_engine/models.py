@@ -46,6 +46,9 @@ class PastAnchor:
     oi_w_past: float = 0.0 # Weekly OI at anchor formation
     oi_m_past: float = 0.0 # Monthly OI at anchor formation
     active: bool = True    # Toggled to False once swept or breached
+    opt_ltp_at_pivot: float = 0.0
+    pricing_source: str = "CONTEMPORANEOUS_CLAMPED"
+    is_refined: bool = False
 
 
 @dataclass

@@ -108,9 +108,11 @@ class RetestSweepEngine:
             except Exception:
                 resolved_bar = None
 
+        pricing_source = "CONTEMPORANEOUS_CLAMPED"
         if resolved_bar and float(resolved_bar.get("high", 0.0)) > 0.0:
             p_past_high = float(resolved_bar["high"])
             p_past_low = float(resolved_bar.get("low", opt_ltp))
+            pricing_source = "HISTORICAL_1M_CANDLE"
         else:
             # Step B: Contemporaneous Pricing & Delta Estimation Fallback
             # Prevent broker cumulative day-high (e.g. 337.80) from corrupting the anchor!
@@ -143,6 +145,9 @@ class RetestSweepEngine:
             a.p_past_low = p_past_low
             a.t_past = center["timestamp"]
             a.oi_w_past = opt_oi
+            a.opt_ltp_at_pivot = opt_ltp
+            a.pricing_source = pricing_source
+            a.is_refined = True
             return a
 
         anchor_key = f"{center['timestamp'].strftime('%H:%M')}_{pivot_strike}"
@@ -155,7 +160,10 @@ class RetestSweepEngine:
             p_past_low=p_past_low,
             t_past=center["timestamp"],
             oi_w_past=opt_oi,
-            active=True
+            active=True,
+            opt_ltp_at_pivot=opt_ltp,
+            pricing_source=pricing_source,
+            is_refined=False
         )
         self.anchors[anchor_key] = anchor
         return anchor

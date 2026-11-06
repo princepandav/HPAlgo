@@ -186,7 +186,15 @@ class NiftyDualEngineRunner:
                                 chain,
                                 option_bar_resolver=self.resolve_option_bar_at_pivot
                             )
-                    logger.info(f"[+] Warmup Complete: {len(self.sweep_engine.anchors)} Anchors active and ready for retest sweeps.")
+                    logger.info(f"[+] Warmup Complete: {len(self.sweep_engine.anchors)} Anchor(s) active and ready for retest sweeps:")
+                    for idx, a in enumerate(self.sweep_engine.anchors.values(), 1):
+                        tgt = "PE" if a.zone_type == "RESISTANCE" else "CE"
+                        src = getattr(a, "pricing_source", "CLAMPED")
+                        logger.info(
+                            f"    [{idx}] {a.zone_type:<10} Strike={a.strike:.0f} {tgt} "
+                            f"| Spot={a.s_past:.2f} | OptHigh={a.p_past_high:.2f} "
+                            f"| Time={a.t_past.strftime('%H:%M')} IST | Source={src}"
+                        )
             except Exception as e:
                 logger.warning(f"Could not warm up morning anchors from history: {e}")
 
@@ -234,10 +242,25 @@ class NiftyDualEngineRunner:
             option_bar_resolver=self.resolve_option_bar_at_pivot
         )
         if discovered_anchor:
+            is_ref = getattr(discovered_anchor, "is_refined", False)
+            tag = "ANCHOR REFINED" if is_ref else "ANCHOR DISCOVERED"
+            tgt_type = "PE" if discovered_anchor.zone_type == "RESISTANCE" else "CE"
+            method_desc = getattr(discovered_anchor, "pricing_source", "CONTEMPORANEOUS_CLAMPED")
+            logger.info("=" * 70)
             logger.info(
-                f"[ANCHOR DISCOVERED] {discovered_anchor.zone_type} at Strike {discovered_anchor.strike:.0f} "
-                f"| Spot={discovered_anchor.s_past:.2f} | Option High={discovered_anchor.p_past_high:.2f}"
+                f"[{tag}] {discovered_anchor.zone_type} at Strike {discovered_anchor.strike:.0f} {tgt_type}\n"
+                f"  - Spot Pivot Level : {discovered_anchor.s_past:.2f} (Pivot Time: {discovered_anchor.t_past.strftime('%H:%M:%S')} IST)\n"
+                f"  - Time-Anchored Opt: High={discovered_anchor.p_past_high:.2f} | Low={discovered_anchor.p_past_low:.2f} | Source={method_desc}\n"
+                f"  - Strike Defense   : OI={discovered_anchor.oi_w_past:,.0f} contracts\n"
+                f"  - Total Pool Status: {len(self.sweep_engine.anchors)} active fortress anchor(s) in memory:"
             )
+            for idx, a in enumerate(self.sweep_engine.anchors.values(), 1):
+                tgt = "PE" if a.zone_type == "RESISTANCE" else "CE"
+                logger.info(
+                    f"    [{idx}] {a.zone_type:<10} | Spot={a.s_past:.2f} | Strike={a.strike:.0f} {tgt} "
+                    f"| OptHigh={a.p_past_high:.2f} | Formed={a.t_past.strftime('%H:%M')} IST"
+                )
+            logger.info("=" * 70)
 
         # 3. Component 1: Futures Price-OI State (Phase 3)
         fut_q = self.data_feed.get_futures_quote()
@@ -251,6 +274,28 @@ class NiftyDualEngineRunner:
 
         # 5. Component 3: 5-Strike Cluster PCR Dominance (Phase 5)
         cluster_metrics = self.cluster_engine.calculate_cluster_metrics(spot_close, chain)
+
+        # Strategic Regime Diagnostic Log every 3M bar
+        nearest_str = "None"
+        if self.sweep_engine.anchors:
+            active_anchors = [a for a in self.sweep_engine.anchors.values() if a.active]
+            if active_anchors:
+                nearest_a = min(active_anchors, key=lambda a: abs(spot_close - a.s_past))
+                dist = spot_close - nearest_a.s_past
+                tgt = "PE" if nearest_a.zone_type == "RESISTANCE" else "CE"
+                nearest_str = f"{nearest_a.zone_type} {nearest_a.strike:.0f}{tgt} @ {nearest_a.s_past:.1f} (dist: {dist:+.1f} pts)"
+
+        box_info = f"Range={fuel_box.range_pts:.1f} pts ({fuel_box.num_bars} bars, {'LOADED' if fuel_box.is_fuel_sufficient else 'BUILDING'})" if fuel_box else "N/A"
+        fut_info = f"{fut_state['regime']} (Price={fut_state.get('current_price', 0.0):.1f}, dOI={fut_state.get('delta_oi', 0.0):+,.0f})"
+        pcr_info = f"Cluster={cluster_metrics.get('cluster_pcr', 1.0):.2f} | ATM={cluster_metrics.get('atm_pcr', 1.0):.2f}"
+
+        logger.info(
+            f"[3M STRATEGIC REGIME {timestamp.strftime('%H:%M')}] Spot={spot_close:.2f} "
+            f"| Futures: {fut_info} "
+            f"| Fuel: {box_info} "
+            f"| PCR: {pcr_info} "
+            f"| Nearest Anchor: {nearest_str}"
+        )
 
         return {
             "timestamp": timestamp,
@@ -347,24 +392,48 @@ class NiftyDualEngineRunner:
             sweep = sweeps[0]
             anchor = sweep["anchor"]
 
+            # Diagnostic log of detected liquidity sweep
+            logger.info(
+                f"[LIQUIDITY SWEEP DETECTED] Strike {target_strike:.0f} {option_type} "
+                f"| Anchor Spot={anchor.s_past:.2f} ({zone_type}) "
+                f"| Sweep Depth={sweep['sweep_penetration']:.1f} pts (Allowed: {self.config.retest_sweep_sl_buffer:.1f}-{self.config.retest_sweep_max_depth:.1f} pts) "
+                f"| Wick={sweep['rejection_wick']:.1f} pts (Min: {self.config.absorption_bottom_wick_min_pts:.1f} pts) "
+                f"| Opt LTP={sweep['option_ltp']:.2f} <= ThetaAdj={sweep['theta_adj_p_past_high']:.2f} "
+                f"| Discount={sweep['raw_discount_pts']:.1f} pts (Min: {self.config.min_discount_pts:.1f} pts)"
+            )
+
             # Gate 1: Macro Compass (Futures Price-OI State)
             if zone_type == "SUPPORT" and not self.futures_engine.is_support_qualified(curr_fut_regime):
-                logger.warning(f"[VETO] Gate 1: Call setup rejected because Futures is in {curr_fut_regime} (Collapsing Floor)!")
+                logger.warning(
+                    f"[GATE 1 VETO: FUTURES STATE] Call setup rejected because Futures is in {curr_fut_regime} "
+                    f"(Collapsing Floor! Requires LONG_BUILDUP, SHORT_COVERING, or NEUTRAL)."
+                )
                 continue
             if zone_type == "RESISTANCE" and not self.futures_engine.is_resistance_qualified(curr_fut_regime):
-                logger.warning(f"[VETO] Gate 1: Put setup rejected because Futures is in {curr_fut_regime}!")
+                logger.warning(
+                    f"[GATE 1 VETO: FUTURES STATE] Put setup rejected because Futures is in {curr_fut_regime} "
+                    f"(Requires SHORT_BUILDUP, LONG_UNWINDING, or NEUTRAL)."
+                )
                 continue
 
             # Gate 2: Consolidation Fuel Engine
             fuel_check = self.fuel_engine.verify_sweep_fuel(sweep["spot_sweep_price"], zone_type)
             if not fuel_check["approved"]:
-                logger.warning(f"[VETO] Gate 2: Sweep rejected - {fuel_check['reason']}")
+                logger.warning(
+                    f"[GATE 2 VETO: CONSOLIDATION FUEL] {zone_type} sweep rejected: {fuel_check['reason']} "
+                    f"(Box Range={fuel_check.get('box_range', 0.0):.1f} pts vs max {self.config.consolidation_range_threshold:.1f} pts, "
+                    f"Bars={fuel_check.get('box_bars', 0)} vs min {self.config.consolidation_min_bars})."
+                )
                 continue
 
             # Gate 3: 5-Strike Cluster PCR Dominance
             opt_val = self.cluster_engine.validate_option_dominance(zone_type, cluster_metrics)
             if not opt_val["approved"]:
-                logger.warning(f"[VETO] Gate 3: Cluster rejected - {opt_val['reason']}")
+                req_str = ">= 1.25 (Put writers dominate)" if zone_type == "SUPPORT" else "<= 0.80 (Call writers dominate)"
+                logger.warning(
+                    f"[GATE 3 VETO: CLUSTER DOMINANCE] Cluster PCR rejected: {opt_val['reason']} "
+                    f"(Current Cluster PCR={cluster_metrics.get('cluster_pcr', 1.0):.2f}, Threshold {req_str})."
+                )
                 continue
 
             # All 4 Gates Passed: Construct Trade Signal!
@@ -394,6 +463,18 @@ class NiftyDualEngineRunner:
                 fut_state=curr_fut_regime,
                 retest_state="FORTIFIED_TRAP_REVERSAL"
             )
+
+            logger.info("=" * 70)
+            logger.info(
+                f"[TRADE SIGNAL GENERATED - ALL 4 GATES QUALIFIED]\n"
+                f"  - Direction   : {signal.direction} (Strike: {signal.strike:.0f} {signal.option_type} | Expiry: {signal.expiry_date})\n"
+                f"  - Spot Level  : {signal.spot_at_signal:.2f} (Anchor: {signal.anchor_spot:.2f}, Swept={sweep['sweep_penetration']:.1f} pts, Wick={sweep['rejection_wick']:.1f} pts)\n"
+                f"  - Option Price: Entry LTP={signal.current_option_ltp:.2f} INR (Anchor High={signal.anchor_option_high:.2f}, Discount={sweep['raw_discount_pts']:.1f} pts)\n"
+                f"  - Stop Loss   : {signal.stop_loss_price:.2f} INR (Risk: {signal.initial_sl_pts:.1f} pts, clamped between 4.5-16.0 pts)\n"
+                f"  - 3R Target   : {signal.target_price:.2f} INR (Target Gain: +{signal.target_3r_pts:.1f} pts | Pure 1:3 Execution)\n"
+                f"  - Gates Status: Futures={signal.fut_state} | Fuel Box={signal.fuel_box_range:.1f} pts | Cluster PCR={signal.cluster_pcr:.2f} ({signal.conviction})"
+            )
+            logger.info("=" * 70)
 
             # Invalidate anchor so it cannot be repeatedly executed
             anchor.active = False
@@ -685,10 +766,22 @@ class NiftyDualEngineRunner:
                         last_heartbeat_sec = now.second
                         regime = self.futures_engine.get_recent_regimes(1)
                         regime_str = regime[0] if regime else "NEUTRAL"
+
+                        nearest_str = "None"
+                        if self.sweep_engine.anchors:
+                            active_anchors = [a for a in self.sweep_engine.anchors.values() if a.active]
+                            if active_anchors:
+                                nearest_a = min(active_anchors, key=lambda a: abs(ltp - a.s_past))
+                                dist = ltp - nearest_a.s_past
+                                tgt = "PE" if nearest_a.zone_type == "RESISTANCE" else "CE"
+                                nearest_str = f"{nearest_a.zone_type} {nearest_a.strike:.0f}{tgt} @ {nearest_a.s_past:.1f} ({dist:+.1f} pts)"
+
                         logger.info(
                             f"[PULSE {now.strftime('%H:%M:%S')}] Spot={ltp:.2f} "
                             f"| 1m=[O:{c1.open:.1f} H:{c1.high:.1f} L:{c1.low:.1f} C:{c1.close:.1f}] "
-                            f"| Futures={regime_str} | Anchors={len(self.sweep_engine.anchors)} | Scanning..."
+                            f"| Futures={regime_str} "
+                            f"| Anchors={len(self.sweep_engine.anchors)} (Nearest: {nearest_str}) "
+                            f"| Scanning..."
                         )
 
                     signal = self.evaluate_1m_retest_sweeps(
