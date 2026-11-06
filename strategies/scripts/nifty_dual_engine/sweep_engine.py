@@ -45,11 +45,12 @@ class RetestSweepEngine:
         spot_high: float,
         spot_low: float,
         spot_close: float,
-        option_chain: List[Dict[str, Any]]
+        option_chain: List[Dict[str, Any]],
+        option_bar_resolver: Optional[Any] = None
     ) -> Optional[PastAnchor]:
         """
         Scans 3-minute bars for 3-bar swing pivots (High > Left & Right, or Low < Left & Right).
-        Records Spot pivot, Option peak, and timestamp.
+        Records Spot pivot, time-anchored option peak, and timestamp.
         """
         bar = {
             "timestamp": timestamp,
@@ -68,62 +69,96 @@ class RetestSweepEngine:
         center = self.spot_3m_history[-2]
         right = self.spot_3m_history[-1]
 
+        is_swing_high = (center["high"] > left["high"]) and (center["high"] > right["high"])
+        is_swing_low = (center["low"] < left["low"]) and (center["low"] < right["low"])
+
+        if not is_swing_high and not is_swing_low:
+            return None
+
+        zone_type = "RESISTANCE" if is_swing_high else "SUPPORT"
+        s_past = center["high"] if is_swing_high else center["low"]
+        target_opt_type = "PE" if is_swing_high else "CE"
+
         pivot_strike = round(center["close"] / self.config.strike_step) * self.config.strike_step
-        anchor_key = f"{center['timestamp'].strftime('%H:%M')}_{pivot_strike}"
+        pivot_spot_range = max(center["high"] - center["low"], right["high"] - right["low"], 5.0)
+        max_opt_swing = max(8.0, pivot_spot_range * 0.65)
 
-        # Resolve option premium high/low for this strike from option chain
-        ce_high = 0.0
-        ce_low = 0.0
-        ce_oi = 0.0
-        pe_high = 0.0
-        pe_low = 0.0
-        pe_oi = 0.0
-
+        # Extract contemporaneous option data for pivot_strike from chain
+        target_opt_data = {}
         for item in option_chain:
             if float(item.get("strike", 0.0)) == pivot_strike:
-                ce_data = item.get("ce", {}) or {}
-                pe_data = item.get("pe", {}) or {}
-                ce_high = float(ce_data.get("high", ce_data.get("ltp", 0.0)))
-                ce_low = float(ce_data.get("low", ce_data.get("ltp", 0.0)))
-                ce_oi = float(ce_data.get("oi", 0.0))
-                pe_high = float(pe_data.get("high", pe_data.get("ltp", 0.0)))
-                pe_low = float(pe_data.get("low", pe_data.get("ltp", 0.0)))
-                pe_oi = float(pe_data.get("oi", 0.0))
+                target_opt_data = item.get(target_opt_type.lower(), {}) or {}
                 break
 
-        # Swing High -> Resistance Anchor (Fortress for Puts)
-        if center["high"] > left["high"] and center["high"] > right["high"]:
-            anchor = PastAnchor(
-                strike=pivot_strike,
-                zone_type="RESISTANCE",
-                tier="TIER_1_FORTRESS",
-                s_past=center["high"],
-                p_past_high=pe_high if pe_high > 0 else 100.0,
-                p_past_low=pe_low,
-                t_past=center["timestamp"],
-                oi_w_past=pe_oi,
-                active=True
-            )
-            self.anchors[anchor_key] = anchor
-            return anchor
+        opt_ltp = float(target_opt_data.get("ltp", 100.0))
+        raw_high = float(target_opt_data.get("high", opt_ltp))
+        raw_low = float(target_opt_data.get("low", opt_ltp))
+        opt_oi = float(target_opt_data.get("oi", 0.0))
 
-        # Swing Low -> Support Anchor (Fortress for Calls)
-        elif center["low"] < left["low"] and center["low"] < right["low"]:
-            anchor = PastAnchor(
-                strike=pivot_strike,
-                zone_type="SUPPORT",
-                tier="TIER_1_FORTRESS",
-                s_past=center["low"],
-                p_past_high=ce_high if ce_high > 0 else 100.0,
-                p_past_low=ce_low,
-                t_past=center["timestamp"],
-                oi_w_past=ce_oi,
-                active=True
-            )
-            self.anchors[anchor_key] = anchor
-            return anchor
+        # Time-Anchored Option High/Low Resolution:
+        # Step A: Attempt exact historical candle resolution for center["timestamp"]
+        resolved_bar = None
+        if option_bar_resolver:
+            try:
+                resolved_bar = option_bar_resolver(
+                    strike=pivot_strike,
+                    option_type=target_opt_type,
+                    pivot_time=center["timestamp"]
+                )
+            except Exception:
+                resolved_bar = None
 
-        return None
+        if resolved_bar and float(resolved_bar.get("high", 0.0)) > 0.0:
+            p_past_high = float(resolved_bar["high"])
+            p_past_low = float(resolved_bar.get("low", opt_ltp))
+        else:
+            # Step B: Contemporaneous Pricing & Delta Estimation Fallback
+            # Prevent broker cumulative day-high (e.g. 337.80) from corrupting the anchor!
+            if raw_high <= (opt_ltp + max_opt_swing) and raw_high >= opt_ltp:
+                p_past_high = raw_high
+            else:
+                # raw_high is the broker cumulative day-high from morning.
+                # Anchor to the option's contemporaneous value during the 3m pivot window.
+                p_past_high = round(opt_ltp + max(2.5, min(max_opt_swing, pivot_spot_range * 0.50)), 2)
+
+            if raw_low >= (opt_ltp - max_opt_swing) and raw_low <= opt_ltp and raw_low > 0.0:
+                p_past_low = raw_low
+            else:
+                p_past_low = max(2.0, round(opt_ltp - max(2.5, min(max_opt_swing, pivot_spot_range * 0.50)), 2))
+
+        # Deduplication & Anchor Proximity Pruning:
+        # Prevent accumulating 30+ duplicate anchors at the same strike and zone during choppy consolidation.
+        existing_match_key = None
+        for k, a in self.anchors.items():
+            if a.active and a.strike == pivot_strike and a.zone_type == zone_type:
+                spot_diff = abs(a.s_past - s_past)
+                if spot_diff <= self.config.anchor_touch_tolerance:
+                    existing_match_key = k
+                    break
+
+        if existing_match_key:
+            a = self.anchors[existing_match_key]
+            a.s_past = s_past
+            a.p_past_high = p_past_high
+            a.p_past_low = p_past_low
+            a.t_past = center["timestamp"]
+            a.oi_w_past = opt_oi
+            return a
+
+        anchor_key = f"{center['timestamp'].strftime('%H:%M')}_{pivot_strike}"
+        anchor = PastAnchor(
+            strike=pivot_strike,
+            zone_type=zone_type,
+            tier="TIER_1_FORTRESS",
+            s_past=s_past,
+            p_past_high=p_past_high,
+            p_past_low=p_past_low,
+            t_past=center["timestamp"],
+            oi_w_past=opt_oi,
+            active=True
+        )
+        self.anchors[anchor_key] = anchor
+        return anchor
 
     # --------------------------------------------------------------------------
     # 2. 1-Minute Retest Sweep & Dynamic Discount Evaluation

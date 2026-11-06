@@ -183,11 +183,28 @@ class NiftyDualEngineRunner:
                             self.sweep_engine.update_3m_anchor_scan(
                                 dt_val,
                                 float(row["open"]), float(row["high"]), float(row["low"]), float(row["close"]),
-                                chain
+                                chain,
+                                option_bar_resolver=self.resolve_option_bar_at_pivot
                             )
                     logger.info(f"[+] Warmup Complete: {len(self.sweep_engine.anchors)} Anchors active and ready for retest sweeps.")
             except Exception as e:
                 logger.warning(f"Could not warm up morning anchors from history: {e}")
+
+    def resolve_option_bar_at_pivot(
+        self,
+        strike: float,
+        option_type: str,
+        pivot_time: datetime
+    ) -> Optional[Dict[str, float]]:
+        """
+        Retrieves the exact OHLC for an option strike at the pivot timestamp.
+        Queries 1m candle history from broker API via data_feed adapter.
+        """
+        if not self.weekly_expiry:
+            return None
+        clean_exp = str(self.weekly_expiry).replace("-", "").upper()
+        symbol = f"NIFTY{clean_exp}{int(strike)}{option_type}"
+        return self.data_feed.get_option_bar_at_time(symbol, pivot_time, window_mins=3)
 
     # --------------------------------------------------------------------------
     # Phase 2 to 5: 3-Minute Strategic Regime & Pivot Anchor Discovery
@@ -213,7 +230,8 @@ class NiftyDualEngineRunner:
 
         # 2. Pivot Anchor Discovery (Phase 2)
         discovered_anchor = self.sweep_engine.update_3m_anchor_scan(
-            timestamp, spot_open, spot_high, spot_low, spot_close, chain
+            timestamp, spot_open, spot_high, spot_low, spot_close, chain,
+            option_bar_resolver=self.resolve_option_bar_at_pivot
         )
         if discovered_anchor:
             logger.info(

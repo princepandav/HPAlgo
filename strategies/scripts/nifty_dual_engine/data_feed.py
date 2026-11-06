@@ -74,6 +74,9 @@ class DualEngineDataFeed:
         self.cached_monthly_expiry: Optional[str] = None
         self.last_expiry_lookup_date: Optional[date] = None
 
+        # Option Candle History Caching for Time-Anchored Pricing
+        self._option_candles_cache: Dict[str, pd.DataFrame] = {}
+
         # Previous bar tracking for deltas
         self.prev_fut_price: float = 0.0
         self.prev_fut_oi: float = 0.0
@@ -329,6 +332,88 @@ class DualEngineDataFeed:
                 }
             })
         return spot, mock_chain
+
+    def get_option_candles(
+        self,
+        symbol: str,
+        interval: str = "1m",
+        days_back: int = 1
+    ) -> pd.DataFrame:
+        """
+        Fetches historical candles for an option contract from broker API.
+        Caches DataFrame in memory to minimize redundant network queries.
+        """
+        if symbol in self._option_candles_cache:
+            df = self._option_candles_cache[symbol]
+            if not df.empty:
+                return df
+
+        if self.client:
+            try:
+                today_str = datetime.now().strftime("%Y-%m-%d")
+                start_date = (datetime.now() - timedelta(days=days_back)).strftime("%Y-%m-%d")
+                df = self.client.history(
+                    symbol=symbol,
+                    exchange="NFO",
+                    interval=interval,
+                    start_date=start_date,
+                    end_date=today_str
+                )
+                if isinstance(df, pd.DataFrame) and not df.empty:
+                    df.columns = [str(c).lower() for c in df.columns]
+                    if "timestamp" not in df.columns:
+                        df = df.reset_index()
+                        if "index" in df.columns and "timestamp" not in df.columns:
+                            df.rename(columns={"index": "timestamp"}, inplace=True)
+
+                    if "timestamp" in df.columns:
+                        if pd.api.types.is_numeric_dtype(df["timestamp"]):
+                            df["dt"] = pd.to_datetime(df["timestamp"], unit="s", errors="coerce")
+                        else:
+                            df["dt"] = pd.to_datetime(df["timestamp"], errors="coerce")
+                        if getattr(df["dt"].dt, "tz", None) is not None:
+                            df["dt"] = df["dt"].dt.tz_localize(None)
+
+                    self._option_candles_cache[symbol] = df
+                    return df
+            except Exception as e:
+                logger.debug(f"Could not fetch option history for {symbol}: {e}")
+
+        return pd.DataFrame()
+
+    def get_option_bar_at_time(
+        self,
+        symbol: str,
+        target_time: datetime,
+        window_mins: int = 3
+    ) -> Optional[Dict[str, float]]:
+        """
+        Retrieves the exact OHLC bar for an option contract at a specific timestamp.
+        Filters for bars spanning [target_time - 1min, target_time + window_mins].
+        Returns: {'high': ..., 'low': ..., 'open': ..., 'close': ...} or None.
+        """
+        df = self.get_option_candles(symbol, interval="1m", days_back=1)
+        if df.empty or "dt" not in df.columns:
+            return None
+
+        clean_time = target_time
+        if getattr(clean_time, "tzinfo", None) is not None:
+            clean_time = clean_time.replace(tzinfo=None)
+
+        start_win = clean_time - timedelta(minutes=1)
+        end_win = clean_time + timedelta(minutes=window_mins + 1)
+
+        mask = (df["dt"] >= start_win) & (df["dt"] <= end_win)
+        df_win = df.loc[mask]
+
+        if not df_win.empty:
+            return {
+                "high": float(df_win["high"].max()),
+                "low": float(df_win["low"].min()),
+                "open": float(df_win["open"].iloc[0]),
+                "close": float(df_win["close"].iloc[-1])
+            }
+        return None
 
     # --------------------------------------------------------------------------
     # 5. Stream 4: India VIX
