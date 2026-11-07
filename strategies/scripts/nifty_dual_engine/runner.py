@@ -416,6 +416,20 @@ class NiftyDualEngineRunner:
         if not is_near_anchor:
             return None
 
+        # Proximity Radar Telemetry: Notify operator that spot is approaching a monitored anchor
+        approached_anchor = next(
+            (a for a in self.sweep_engine.anchors.values() if a.active and (abs(spot_1m_close - a.s_past) <= 30.0 or abs(spot_1m_low - a.s_past) <= 20.0 or abs(spot_1m_high - a.s_past) <= 20.0)),
+            None
+        )
+        if approached_anchor and (timestamp.second == 0 or timestamp.second == 30):
+            dist = spot_1m_close - approached_anchor.s_past
+            tgt_opt = "PE" if approached_anchor.zone_type == "RESISTANCE" else "CE"
+            logger.info(
+                f"[PROXIMITY RADAR] Spot={spot_1m_close:.2f} is within {abs(dist):.1f} pts of {approached_anchor.zone_type} "
+                f"(Anchor: {approached_anchor.s_past:.2f} | Strike {approached_anchor.strike:.0f} {tgt_opt}) | "
+                f"Active 1m Scanning for Sweep & Stop-Hunt..."
+            )
+
         # Fetch live chain
         spot_ltp, chain = self.data_feed.get_option_chain(self.weekly_expiry, strike_count=10, with_greeks=True)
         atm_strike = round(spot_1m_close / self.config.strike_step) * self.config.strike_step
@@ -570,10 +584,28 @@ class NiftyDualEngineRunner:
                     )
                     continue
 
-            # All 4 Gates Passed: Construct Trade Signal!
+            # All 7 Gates Passed: Display Full Gate Audit Checklist
             self.trade_counter += 1
             clamped_sl_pts = sweep["clamped_sl_pts"]
             target_3r_pts = sweep["target_3r_pts"]
+
+            directive_str = self.session_lifecycle.thesis.strategy_directive if self.session_lifecycle.thesis else "ACTIVE"
+            flip_val = self.latest_gex_dex.zero_gamma_flip if self.latest_gex_dex else 0.0
+            verdict_str = retest_eval.deployment_verdict if retest_eval else "VERIFIED"
+            p_val = p_conv if self.latest_gex_dex else 0.50
+
+            logger.info("=" * 70)
+            logger.info(
+                f"[GATE AUDIT: 7/7 GATES QUALIFIED] Strike {target_strike:.0f} {option_type} ({zone_type})\n"
+                f"  [✓] Gate 1 (Futures Compass)    : PASS ({curr_fut_regime})\n"
+                f"  [✓] Gate 2 (Consolidation Fuel) : PASS (Range={fuel_check.get('box_range', 0.0):.1f} pts, {fuel_check.get('box_bars', 0)} bars)\n"
+                f"  [✓] Gate 3 (Cluster Dominance)  : PASS (Cluster PCR={cluster_metrics.get('cluster_pcr', 1.0):.2f})\n"
+                f"  [✓] Gate 3.1 (Session Thesis)   : PASS (Directive={directive_str})\n"
+                f"  [✓] Gate 3.2 (Zero-Gamma Flip)  : PASS (Spot {spot_1m_close:.1f} vs Flip {flip_val:.1f})\n"
+                f"  [✓] Gate 3.3 (Adaptive Convict) : PASS (P={p_val:.1%})\n"
+                f"  [✓] Gate 3.4 (Capital Ledger)   : PASS (Verdict={verdict_str})"
+            )
+            logger.info("=" * 70)
 
             conviction_str = "HIGH_PROBABILITY" if (retest_eval and retest_eval.conviction_score >= 0.65) else opt_val.get("conviction", "NORMAL_PROBABILITY")
             retest_state_str = "FORTIFIED_TRAP_REVERSAL" if (retest_eval and retest_eval.is_false_breakout_confirmed) else "STANDARD_SWEEP_REVERSAL"
@@ -735,6 +767,26 @@ class NiftyDualEngineRunner:
 
         action = result.get("action", "HOLD")
 
+        # 0. Live Trade Progress Monitoring (every 30 seconds)
+        if action == "HOLD":
+            pnl_pts = round(current_ltp - pos.entry_price, 2)
+            pnl_inr = round(pnl_pts * pos.contracts, 2)
+            r_mult = round(pnl_pts / max(pos.risk_pts, 0.1), 2)
+            pts_to_target = round(pos.target_price - current_ltp, 2)
+            pts_to_sl = round(current_ltp - pos.current_sl, 2)
+            be_status = "ACTIVE (Locked at Cost)" if pos.is_be_shield_active else f"ARMED at +{pos.risk_pts*2:.1f} pts (+2.0R)"
+
+            if current_time.second % 30 == 0:
+                logger.info(
+                    f"[TRADE IN PROGRESS {current_time.strftime('%H:%M:%S')}] {pos.symbol} "
+                    f"| LTP={current_ltp:.2f} (Entry={pos.entry_price:.2f}) "
+                    f"| PnL={pnl_pts:+.2f} pts ({r_mult:+.2f}R | Rs. {pnl_inr:+,.2f}) "
+                    f"| Peak={current_high:.2f} | Trough={current_low:.2f} "
+                    f"| SL={pos.current_sl:.2f} (Dist: {pts_to_sl:.1f} pts) "
+                    f"| Target={pos.target_price:.2f} (Dist: {pts_to_target:.1f} pts) "
+                    f"| BE Shield: {be_status}"
+                )
+
         # 1. Breakeven Shield Activation at +2.0R
         if action == "MODIFY_SL":
             logger.info(f"[BE SHIELD ACTIVATED] {pos.symbol} reached +2.0R! Stop raised to {result['new_sl']:.2f}")
@@ -810,10 +862,20 @@ class NiftyDualEngineRunner:
         Continuous production polling and execution loop.
         Runs from 09:15 to 15:30 on trading days.
         """
-        logger.info("=" * 70)
-        logger.info("HP ALGO: NIFTY QUANTITATIVE DUAL-ENGINE LIVE RUNNER STARTED")
-        logger.info("Author & Lead Quant: Prince Pandav | Target: NIFTY 50 Options")
-        logger.info("=" * 70)
+        logger.info("=" * 80)
+        logger.info("        HP ALGO: NIFTY QUANTITATIVE DUAL-ENGINE MASTER RUNNER")
+        logger.info("        Author & Lead Quant: Prince Pandav | Target: NIFTY 50 Options")
+        logger.info("=" * 80)
+        logger.info(
+            f"[*] Master Strategy Parameters Loaded:\n"
+            f"    - Initial Capital : Rs. {self.config.initial_capital:,.2f}\n"
+            f"    - Risk Per Trade  : {self.config.risk_per_trade_pct*100:.1f}%\n"
+            f"    - Risk-Reward     : Pure 1:{self.config.trail_milestone_r:.0f} (Zero partial scaling)\n"
+            f"    - SL Bounds       : {self.config.min_sl_floor_pts:.1f} pts floor to {self.config.max_option_sl_ceiling_pts:.1f} pts ceiling\n"
+            f"    - Trading Window  : {self.config.trading_start_time.strftime('%H:%M')} to {self.config.trading_end_time.strftime('%H:%M')} IST\n"
+            f"    - Circuit Breaker : -{self.config.daily_max_loss_pct*100:.1f}% Daily Max Loss Limit"
+        )
+        logger.info("=" * 80)
 
         self.is_running = True
         self.reset_daily_session()
