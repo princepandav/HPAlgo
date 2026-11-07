@@ -15,18 +15,21 @@ Governs:
 from typing import Dict, Any, List, Optional
 from datetime import datetime
 try:
-    from .models import PastAnchor
+    from .models import PastAnchor, InstitutionalAnchorSnapshot, RetestSnapshotEvaluation
     from .config import EngineConfig
+    from .gex_dex_engine import GEXDEXExposureEngine
 except ImportError:
-    from models import PastAnchor
+    from models import PastAnchor, InstitutionalAnchorSnapshot, RetestSnapshotEvaluation
     from config import EngineConfig
+    from gex_dex_engine import GEXDEXExposureEngine
 
 
 class RetestSweepEngine:
     """Detects liquidity sweeps behind anchors and validates entry inside the Dynamic Discount Zone."""
 
-    def __init__(self, config: Optional[EngineConfig] = None):
+    def __init__(self, config: Optional[EngineConfig] = None, gex_dex_engine: Optional[GEXDEXExposureEngine] = None):
         self.config = config or EngineConfig()
+        self.gex_dex_engine = gex_dex_engine or GEXDEXExposureEngine(lot_size=self.config.lot_size)
         self.anchors: Dict[str, PastAnchor] = {}
         self.spot_3m_history: List[Dict[str, Any]] = []
 
@@ -138,6 +141,25 @@ class RetestSweepEngine:
                     existing_match_key = k
                     break
 
+        # Capture Multi-Dimensional Institutional Anchor Snapshot
+        snapshot = None
+        if self.gex_dex_engine and option_chain:
+            try:
+                pe_bar = option_bar_resolver(strike=pivot_strike, option_type="PE", pivot_time=center["timestamp"]) if option_bar_resolver else None
+                ce_bar = option_bar_resolver(strike=pivot_strike, option_type="CE", pivot_time=center["timestamp"]) if option_bar_resolver else None
+                snapshot = self.gex_dex_engine.capture_anchor_snapshot(
+                    timestamp=center["timestamp"],
+                    spot_price=s_past,
+                    strike=pivot_strike,
+                    zone_type=zone_type,
+                    option_chain=option_chain,
+                    dte_days=4.0,
+                    pe_bar=pe_bar,
+                    ce_bar=ce_bar
+                )
+            except Exception:
+                snapshot = None
+
         if existing_match_key:
             a = self.anchors[existing_match_key]
             a.s_past = s_past
@@ -148,6 +170,8 @@ class RetestSweepEngine:
             a.opt_ltp_at_pivot = opt_ltp
             a.pricing_source = pricing_source
             a.is_refined = True
+            if snapshot:
+                a.snapshot = snapshot
             return a
 
         anchor_key = f"{center['timestamp'].strftime('%H:%M')}_{pivot_strike}"
@@ -163,7 +187,8 @@ class RetestSweepEngine:
             active=True,
             opt_ltp_at_pivot=opt_ltp,
             pricing_source=pricing_source,
-            is_refined=False
+            is_refined=False,
+            snapshot=snapshot
         )
         self.anchors[anchor_key] = anchor
         return anchor
@@ -182,10 +207,18 @@ class RetestSweepEngine:
         option_high: float,
         option_low: float,
         option_type: str,
-        current_strike: float
+        current_strike: float,
+        option_chain: Optional[List[Dict[str, Any]]] = None,
+        dte_days: float = 4.0,
+        counter_option_bar: Optional[Dict[str, Any]] = None
     ) -> List[Dict[str, Any]]:
         """
         Evaluates 1-minute candle ticks for an institutional liquidity sweep past past anchors.
+        Integrates:
+          - Spot sweep penetration (>=2.0 pts) and zone retests.
+          - Rejection wick absorption (>=2.0 pts).
+          - Option Stop-Hunt Trap & False Breakout verification (PE spiking past H_PE_past on support).
+          - Real-time Capital Deployment Lie Detector (Money Deployed vs Money Abandoned).
         """
         qualified_sweeps = []
 
@@ -249,6 +282,23 @@ class RetestSweepEngine:
             raw_sl_pts = option_ltp - option_low if option_low > 0 else 8.0
             clamped_sl_pts = max(self.config.min_sl_floor_pts, min(self.config.max_option_sl_ceiling_pts, raw_sl_pts + 1.5))
 
+            # Advanced Multi-Dimensional Snapshot Retest Evaluation (The Lie Detector)
+            retest_eval = None
+            if anchor.snapshot and self.gex_dex_engine and option_chain:
+                try:
+                    retest_eval = self.gex_dex_engine.evaluate_retest_snapshot(
+                        timestamp=timestamp,
+                        anchor_snapshot=anchor.snapshot,
+                        current_spot=spot_1m_close,
+                        current_option_chain=option_chain,
+                        dte_days=dte_days,
+                        current_pe_bar=counter_option_bar if is_support else None,
+                        current_ce_bar=counter_option_bar if not is_support else None,
+                        anchor_key=anchor_key
+                    )
+                except Exception:
+                    retest_eval = None
+
             qualified_sweeps.append({
                 "anchor": anchor,
                 "anchor_key": anchor_key,
@@ -265,8 +315,17 @@ class RetestSweepEngine:
                 "raw_discount_pts": raw_discount_pts,
                 "clamped_sl_pts": clamped_sl_pts,
                 "target_3r_pts": round(clamped_sl_pts * self.config.trail_milestone_r, 2),
-                "elapsed_mins": elapsed_mins
+                "elapsed_mins": elapsed_mins,
+                "retest_eval": retest_eval,
+                "deployment_verdict": retest_eval.deployment_verdict if retest_eval else "NORMAL",
+                "conviction_score": retest_eval.conviction_score if retest_eval else 0.50,
+                "is_false_breakout": retest_eval.is_false_breakout_confirmed if retest_eval else False,
+                "delta_oi_counter": retest_eval.delta_oi_counter if retest_eval else 0.0,
+                "capital_deployment_ratio": retest_eval.capital_deployment_ratio if retest_eval else 0.50,
+                "diagnostic_summary": retest_eval.diagnostic_summary if retest_eval else ""
             })
+
+        return qualified_sweeps
 
         return qualified_sweeps
 

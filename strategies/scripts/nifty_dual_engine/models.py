@@ -49,6 +49,87 @@ class PastAnchor:
     opt_ltp_at_pivot: float = 0.0
     pricing_source: str = "CONTEMPORANEOUS_CLAMPED"
     is_refined: bool = False
+    snapshot: Optional['InstitutionalAnchorSnapshot'] = None
+
+
+@dataclass
+class InstitutionalAnchorSnapshot:
+    """
+    Comprehensive multi-dimensional institutional ledger snapshot captured at the exact 1m candle pivot.
+    When Spot prints a 1m LOW at support, ATM PE prints a HIGH (H_PE_past) and ATM CE prints a LOW.
+    When Spot prints a 1m HIGH at resistance, ATM CE prints a HIGH (H_CE_past) and ATM PE prints a LOW.
+    """
+    timestamp: datetime
+    spot_price: float
+    strike: float
+    zone_type: str                  # "SUPPORT" or "RESISTANCE"
+    # Option prices at pivot
+    pe_high: float                  # Peak ATM PE high reached during pivot candle
+    pe_low: float
+    pe_ltp: float
+    ce_high: float
+    ce_low: float                   # Trough ATM CE low reached during pivot candle
+    ce_ltp: float
+    # Greeks & Theta decay baseline
+    pe_iv: float = 14.0
+    ce_iv: float = 14.0
+    pe_delta: float = -0.50
+    ce_delta: float = 0.50
+    gamma: float = 0.001
+    theta_pe_hourly: float = 2.50   # Expected option points decay per hour
+    theta_ce_hourly: float = 2.50
+    # Institutional Open Interest & Hedging Inventory (in ₹ Crores)
+    pe_oi: float = 0.0
+    ce_oi: float = 0.0
+    strike_pcr: float = 1.0
+    pe_dex_cr: float = 0.0
+    ce_dex_cr: float = 0.0
+    net_dex_cr: float = 0.0
+    writer_dex_cr: float = 0.0
+    pe_gex_cr: float = 0.0
+    ce_gex_cr: float = 0.0
+    net_gex_cr: float = 0.0
+
+
+@dataclass
+class RetestSnapshotEvaluation:
+    """
+    Diagnostic confirmation evaluation when Spot revisits an established anchor support/resistance zone.
+    Detects market maker option stop-hunts, theta-adjusted fair values, and capital deployment vs abandonment.
+    """
+    timestamp: datetime
+    anchor_key: str
+    zone_type: str                  # "SUPPORT" or "RESISTANCE"
+    strike: float
+    elapsed_mins: float
+    spot_current: float
+    spot_anchor: float
+    spot_diff_pts: float            # Spot distance from anchor
+    # Theta-Adjusted Option Pricing & Stop-Hunt Trap Detection
+    counter_option_type: str        # "PE" for Support (since PE is high), "CE" for Resistance
+    past_option_high: float         # Original high recorded at pivot
+    theta_decay_expected_pts: float # Expected points eaten by time
+    theta_adj_option_high: float    # Fair expected option high after decay
+    current_option_high: float      # Live 1m candle high of the option
+    current_option_close: float     # Live 1m candle close of the option
+    current_option_ltp: float
+    spike_pierced_past_high: bool   # True if market makers pushed option above past high (Stop Hunt)
+    rejection_wick_pts: float       # Top wick points on the option candle (false breakout exhaustion)
+    rejection_wick_ratio: float     # Top wick / Candle range (>=0.35 indicates strong seller absorption)
+    is_false_breakout_confirmed: bool # True if option spiked past high but closed below with top wick
+    # Institutional Money Flow & Capital Deployment Lie Detector
+    delta_oi_counter: float         # Change in counter-party OI (e.g., Put OI change at support)
+    delta_oi_pro: float             # Change in pro-trend OI (e.g., Call OI change at support)
+    delta_dex_counter_cr: float     # Change in counter-party DEX in ₹ Crores
+    current_strike_pcr: float
+    capital_deployment_ratio: float # Normalized [0.0, 1.0]: >0.60 = Heavy defensive capital deployed
+    iv_shift_pct: float             # IV expansion or collapse on the spike
+    # Final Verdict & Recommended Action
+    deployment_verdict: str         # "MONEY_DEPLOYED_ABSORPTION", "MONEY_ABANDONED_BREAKDOWN", "UNCERTAIN_CHOP"
+    conviction_score: float         # Continuous probability in [0.0, 1.0]
+    recommended_action: str         # "BUY_CALL_BOUNCE", "BUY_PUT_WATERFALL", "VETO_TRADE"
+    diagnostic_summary: str
+
 
 
 @dataclass

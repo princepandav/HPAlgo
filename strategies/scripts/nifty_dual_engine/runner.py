@@ -133,6 +133,7 @@ class NiftyDualEngineRunner:
         # Quantitative GEX & DEX Engine (Zero Static Thresholds)
         lot_size = getattr(self.config, "lot_size", 65)
         self.gex_dex_engine = GEXDEXExposureEngine(lot_size=lot_size)
+        self.sweep_engine.gex_dex_engine = self.gex_dex_engine
         self.latest_gex_dex: Optional[MarketExposureProfile] = None
 
         # Multi-Phase Session Lifecycle Engine (09:15 Scan -> 09:30 Thesis Lock -> Confirmation)
@@ -445,7 +446,12 @@ class NiftyDualEngineRunner:
             opt_high = float(opt_data.get("high", opt_ltp + 5.0))
             opt_low = float(opt_data.get("low", opt_ltp - 5.0))
 
-            # 1. Sweep Engine Check (Retest Sweep + Dynamic Discount Zone)
+            # Counter option data (e.g. for Support -> PE is counter option)
+            counter_opt_type = "PE" if option_type == "CE" else "CE"
+            counter_item = chain_by_strike.get(atm_strike, {})
+            counter_data = counter_item.get(counter_opt_type.lower(), {}) if counter_item else {}
+
+            # 1. Sweep Engine Check (Retest Sweep + Dynamic Discount Zone + Ledger Lie Detector)
             sweeps = self.sweep_engine.evaluate_1m_retest_sweep(
                 timestamp=timestamp,
                 spot_1m_open=spot_1m_open,
@@ -456,7 +462,10 @@ class NiftyDualEngineRunner:
                 option_high=opt_high,
                 option_low=opt_low,
                 option_type=option_type,
-                current_strike=target_strike
+                current_strike=target_strike,
+                option_chain=chain,
+                dte_days=4.0,
+                counter_option_bar=counter_data
             )
 
             if not sweeps:
@@ -464,8 +473,9 @@ class NiftyDualEngineRunner:
 
             sweep = sweeps[0]
             anchor = sweep["anchor"]
+            retest_eval = sweep.get("retest_eval")
 
-            # Diagnostic log of detected liquidity sweep
+            # Diagnostic log of detected liquidity sweep & ledger comparison
             logger.info(
                 f"[LIQUIDITY SWEEP DETECTED] Strike {target_strike:.0f} {option_type} "
                 f"| Anchor Spot={anchor.s_past:.2f} ({zone_type}) "
@@ -474,6 +484,17 @@ class NiftyDualEngineRunner:
                 f"| Opt LTP={sweep['option_ltp']:.2f} <= ThetaAdj={sweep['theta_adj_p_past_high']:.2f} "
                 f"| Discount={sweep['raw_discount_pts']:.1f} pts (Min: {self.config.min_discount_pts:.1f} pts)"
             )
+
+            if retest_eval:
+                logger.info(
+                    f"[INSTITUTIONAL RETEST DIAGNOSTIC] Strike {target_strike:.0f} {zone_type} | "
+                    f"Verdict={retest_eval.deployment_verdict} (Conviction={retest_eval.conviction_score:.1%}) | "
+                    f"StopHunt Pierced={retest_eval.spike_pierced_past_high} | "
+                    f"Counter Opt Wick={retest_eval.rejection_wick_ratio*100:.1f}% ({retest_eval.rejection_wick_pts:.1f} pts) | "
+                    f"dOI={retest_eval.delta_oi_counter:+.0f} | dDEX={retest_eval.delta_dex_counter_cr:+.1f} Cr | "
+                    f"Capital Deployment Ratio={retest_eval.capital_deployment_ratio:.1%} | "
+                    f"Theta-Decayed Fair High={retest_eval.theta_adj_option_high:.2f} (Past={retest_eval.past_option_high:.2f})"
+                )
 
             # Gate 1: Macro Compass (Futures Price-OI State)
             if zone_type == "SUPPORT" and not self.futures_engine.is_support_qualified(curr_fut_regime):
@@ -534,10 +555,28 @@ class NiftyDualEngineRunner:
                     )
                     continue
 
+            # Gate 3.4: Institutional Capital Abandonment & Liquidation Shield
+            if retest_eval:
+                if retest_eval.deployment_verdict == "MONEY_ABANDONED_BREAKDOWN" and zone_type == "SUPPORT":
+                    logger.warning(
+                        f"[GATE 3.4 VETO: CAPITAL ABANDONMENT] Support anchor at {anchor.s_past:.1f} was ABANDONED by Put writers! "
+                        f"Writers liquidated {retest_eval.delta_oi_counter:+.0f} contracts. Floor collapsing. CALL buy blocked."
+                    )
+                    continue
+                if retest_eval.deployment_verdict == "MONEY_ABANDONED_BREAKDOWN" and zone_type == "RESISTANCE":
+                    logger.warning(
+                        f"[GATE 3.4 VETO: CAPITAL ABANDONMENT] Resistance anchor at {anchor.s_past:.1f} was COVERED by Call writers! "
+                        f"Writers covered {retest_eval.delta_oi_counter:+.0f} contracts. Ceiling breached. PUT buy blocked."
+                    )
+                    continue
+
             # All 4 Gates Passed: Construct Trade Signal!
             self.trade_counter += 1
             clamped_sl_pts = sweep["clamped_sl_pts"]
             target_3r_pts = sweep["target_3r_pts"]
+
+            conviction_str = "HIGH_PROBABILITY" if (retest_eval and retest_eval.conviction_score >= 0.65) else opt_val.get("conviction", "NORMAL_PROBABILITY")
+            retest_state_str = "FORTIFIED_TRAP_REVERSAL" if (retest_eval and retest_eval.is_false_breakout_confirmed) else "STANDARD_SWEEP_REVERSAL"
 
             signal = TradeSignal(
                 signal_id=f"SIG_{self.trade_counter}_{timestamp.strftime('%H%M%S')}",
@@ -555,11 +594,11 @@ class NiftyDualEngineRunner:
                 target_3r_pts=target_3r_pts,
                 target_price=round(opt_ltp + target_3r_pts, 2),
                 stop_loss_price=round(opt_ltp - clamped_sl_pts, 2),
-                conviction=opt_val.get("conviction", "NORMAL_PROBABILITY"),
+                conviction=conviction_str,
                 fuel_box_range=fuel_check.get("box_range", 0.0),
                 cluster_pcr=cluster_metrics.get("cluster_pcr", 1.0),
                 fut_state=curr_fut_regime,
-                retest_state="FORTIFIED_TRAP_REVERSAL"
+                retest_state=retest_state_str
             )
 
             logger.info("=" * 70)

@@ -23,6 +23,12 @@ from typing import Dict, Any, List, Tuple, Optional
 from datetime import datetime
 from dataclasses import dataclass, field
 
+try:
+    from .models import InstitutionalAnchorSnapshot, RetestSnapshotEvaluation
+except ImportError:
+    from models import InstitutionalAnchorSnapshot, RetestSnapshotEvaluation
+
+
 
 def norm_cdf(x: float) -> float:
     """High-precision standard normal cumulative distribution function."""
@@ -462,3 +468,301 @@ class GEXDEXExposureEngine:
 
         self.history.append(profile)
         return profile
+
+    # --------------------------------------------------------------------------
+    # 5. Advanced Anchor Ledger Snapshot & Option Stop-Hunt Retest Lie Detector
+    # --------------------------------------------------------------------------
+    def capture_anchor_snapshot(
+        self,
+        timestamp: datetime,
+        spot_price: float,
+        strike: float,
+        zone_type: str,
+        option_chain: List[Dict[str, Any]],
+        dte_days: float = 4.0,
+        pe_bar: Optional[Dict[str, Any]] = None,
+        ce_bar: Optional[Dict[str, Any]] = None
+    ) -> InstitutionalAnchorSnapshot:
+        """
+        Captures a multi-dimensional ledger snapshot at the exact 1-minute pivot bar:
+          - When Spot prints a 1m LOW at SUPPORT:
+              ATM PE reaches its candle HIGH (H_PE_past) and ATM CE reaches its LOW.
+          - When Spot prints a 1m HIGH at RESISTANCE:
+              ATM CE reaches its candle HIGH (H_CE_past) and ATM PE reaches its LOW.
+        Calculates exact Greek exposures, Rupee DEX/GEX in ₹ Crores, and baseline hourly theta decay.
+        """
+        strike_item = {}
+        for item in option_chain:
+            if float(item.get("strike", 0.0)) == strike:
+                strike_item = item
+                break
+
+        ce_data = strike_item.get("ce", {}) or {}
+        pe_data = strike_item.get("pe", {}) or {}
+
+        ce_ltp = float(ce_data.get("ltp", 100.0))
+        pe_ltp = float(pe_data.get("ltp", 100.0))
+        ce_oi = float(ce_data.get("oi", 0.0))
+        pe_oi = float(pe_data.get("oi", 0.0))
+        ce_iv = float(ce_data.get("iv", 14.0) or 14.0)
+        pe_iv = float(pe_data.get("iv", 14.0) or 14.0)
+        avg_iv = (ce_iv + pe_iv) / 2.0
+
+        # Resolve High/Low: Prefer contemporary 1m bar, fallback to quote
+        if pe_bar:
+            pe_high = float(pe_bar.get("high", pe_ltp))
+            pe_low = float(pe_bar.get("low", pe_ltp))
+        else:
+            pe_high = float(pe_data.get("high", pe_ltp))
+            pe_low = float(pe_data.get("low", pe_ltp))
+
+        if ce_bar:
+            ce_high = float(ce_bar.get("high", ce_ltp))
+            ce_low = float(ce_bar.get("low", ce_ltp))
+        else:
+            ce_high = float(ce_data.get("high", ce_ltp))
+            ce_low = float(ce_data.get("low", ce_ltp))
+
+        # Black-Scholes Greeks
+        ce_delta, pe_delta, gamma = self.calculate_greeks(spot_price, strike, avg_iv, dte_days)
+
+        # Theoretical Hourly Theta Decay in points
+        # Theta_day = (S * N'(d1) * sigma) / (2 * sqrt(T)) + ...
+        # Hourly theta is approximately Theta_day / 6.25 (trading hours)
+        T = max(dte_days / 365.0, 0.0001)
+        sigma = avg_iv / 100.0
+        denom = sigma * math.sqrt(T)
+        d1 = (math.log(spot_price / strike) + (self.r + 0.5 * sigma ** 2) * T) / denom
+        daily_theta_base = (spot_price * norm_pdf(d1) * sigma) / (2.0 * math.sqrt(T))
+        hourly_theta_pts = max(1.5, min(8.0, round((daily_theta_base / 365.0) / 6.25, 2)))
+
+        # Rupee Exposures in ₹ Crores
+        pe_dex_cr = (pe_delta * pe_oi * spot_price * self.lot_size) / 1e7
+        ce_dex_cr = (ce_delta * ce_oi * spot_price * self.lot_size) / 1e7
+        net_dex_cr = ce_dex_cr + pe_dex_cr
+        writer_dex_cr = (pe_oi * abs(pe_delta) - ce_oi * ce_delta) * spot_price * self.lot_size / 1e7
+
+        # GEX per 1% move
+        pe_gex_cr = (-gamma * pe_oi * (spot_price ** 2) * 0.01 * self.lot_size) / 1e7
+        ce_gex_cr = (gamma * ce_oi * (spot_price ** 2) * 0.01 * self.lot_size) / 1e7
+        net_gex_cr = ce_gex_cr + pe_gex_cr
+        strike_pcr = round(pe_oi / max(ce_oi, 1.0), 2)
+
+        return InstitutionalAnchorSnapshot(
+            timestamp=timestamp,
+            spot_price=spot_price,
+            strike=strike,
+            zone_type=zone_type,
+            pe_high=round(pe_high, 2),
+            pe_low=round(pe_low, 2),
+            pe_ltp=round(pe_ltp, 2),
+            ce_high=round(ce_high, 2),
+            ce_low=round(ce_low, 2),
+            ce_ltp=round(ce_ltp, 2),
+            pe_iv=round(pe_iv, 2),
+            ce_iv=round(ce_iv, 2),
+            pe_delta=round(pe_delta, 3),
+            ce_delta=round(ce_delta, 3),
+            gamma=round(gamma, 6),
+            theta_pe_hourly=hourly_theta_pts,
+            theta_ce_hourly=hourly_theta_pts,
+            pe_oi=pe_oi,
+            ce_oi=ce_oi,
+            strike_pcr=strike_pcr,
+            pe_dex_cr=round(pe_dex_cr, 2),
+            ce_dex_cr=round(ce_dex_cr, 2),
+            net_dex_cr=round(net_dex_cr, 2),
+            writer_dex_cr=round(writer_dex_cr, 2),
+            pe_gex_cr=round(pe_gex_cr, 2),
+            ce_gex_cr=round(ce_gex_cr, 2),
+            net_gex_cr=round(net_gex_cr, 2)
+        )
+
+    def evaluate_retest_snapshot(
+        self,
+        timestamp: datetime,
+        anchor_snapshot: InstitutionalAnchorSnapshot,
+        current_spot: float,
+        current_option_chain: List[Dict[str, Any]],
+        dte_days: float = 4.0,
+        current_pe_bar: Optional[Dict[str, Any]] = None,
+        current_ce_bar: Optional[Dict[str, Any]] = None,
+        anchor_key: str = ""
+    ) -> RetestSnapshotEvaluation:
+        """
+        Evaluates an established anchor when Spot returns to the support/resistance zone.
+        Detects:
+          1. Time decay adjustment: Expected option price drop due to elapsed Theta.
+          2. Option Stop-Hunt Trap: Market makers spiking the option past past peak to harvest liquidity.
+          3. False Breakout Rejection: Option upper wick exhaustion and failure to sustain.
+          4. Capital Deployment Lie Detector: Are institutions adding defensive OI and Rupee DEX,
+             or are they liquidating and fleeing the strike?
+        """
+        strike = anchor_snapshot.strike
+        zone_type = anchor_snapshot.zone_type
+        is_support = (zone_type == "SUPPORT")
+        counter_opt_type = "PE" if is_support else "CE"
+
+        # 1. Elapsed time & Expected Theta Decay
+        elapsed_secs = max(0.0, (timestamp - anchor_snapshot.timestamp).total_seconds())
+        elapsed_mins = round(elapsed_secs / 60.0, 1)
+        elapsed_hours = elapsed_mins / 60.0
+
+        hourly_theta = anchor_snapshot.theta_pe_hourly if is_support else anchor_snapshot.theta_ce_hourly
+        theta_decay_expected = round(hourly_theta * elapsed_hours, 2)
+
+        past_opt_high = anchor_snapshot.pe_high if is_support else anchor_snapshot.ce_high
+        # Theta-adjusted fair expected high (capped at 35% max time decay)
+        max_decay_cap = past_opt_high * 0.35
+        actual_decay_applied = min(theta_decay_expected, max_decay_cap)
+        theta_adj_opt_high = round(max(2.0, past_opt_high - actual_decay_applied), 2)
+
+        # 2. Extract current option prices
+        strike_item = {}
+        for item in current_option_chain:
+            if float(item.get("strike", 0.0)) == strike:
+                strike_item = item
+                break
+
+        target_data = strike_item.get(counter_opt_type.lower(), {}) or {}
+        current_ltp = float(target_data.get("ltp", 100.0))
+        current_bar = current_pe_bar if is_support else current_ce_bar
+
+        if current_bar:
+            curr_opt_high = float(current_bar.get("high", current_ltp))
+            curr_opt_low = float(current_bar.get("low", current_ltp))
+            curr_opt_close = float(current_bar.get("close", current_ltp))
+        else:
+            curr_opt_high = float(target_data.get("high", current_ltp))
+            curr_opt_low = float(target_data.get("low", current_ltp))
+            curr_opt_close = current_ltp
+
+        # 3. Option Stop-Hunt Trap & Rejection Wick Analysis
+        # Pierced check: Did option hit or exceed the past high or theta-adjusted high?
+        spike_pierced = (curr_opt_high >= (past_opt_high - 1.0)) or (curr_opt_high >= theta_adj_opt_high)
+        rejection_wick_pts = round(max(0.0, curr_opt_high - curr_opt_close), 2)
+        candle_range = max(curr_opt_high - curr_opt_low, 1.0)
+        rejection_wick_ratio = round(rejection_wick_pts / candle_range, 3)
+
+        # False breakout is confirmed if option spiked into liquidity and was sharply rejected back down
+        is_false_breakout = spike_pierced and (rejection_wick_ratio >= 0.30 or rejection_wick_pts >= 2.0)
+
+        # 4. Institutional Capital Deployment Lie Detector
+        curr_pe_oi = float(strike_item.get("pe", {}).get("oi", 0.0))
+        curr_ce_oi = float(strike_item.get("ce", {}).get("oi", 0.0))
+        curr_strike_pcr = round(curr_pe_oi / max(curr_ce_oi, 1.0), 2)
+
+        curr_ce_delta, curr_pe_delta, _ = self.calculate_greeks(
+            current_spot, strike, float(target_data.get("iv", 14.0) or 14.0), dte_days
+        )
+        curr_counter_delta = curr_pe_delta if is_support else curr_ce_delta
+        curr_counter_oi = curr_pe_oi if is_support else curr_ce_oi
+        curr_counter_dex_cr = (curr_counter_delta * curr_counter_oi * current_spot * self.lot_size) / 1e7
+
+        past_counter_oi = anchor_snapshot.pe_oi if is_support else anchor_snapshot.ce_oi
+        past_pro_oi = anchor_snapshot.ce_oi if is_support else anchor_snapshot.pe_oi
+        past_counter_dex_cr = anchor_snapshot.pe_dex_cr if is_support else anchor_snapshot.ce_dex_cr
+
+        delta_oi_counter = curr_counter_oi - past_counter_oi
+        delta_oi_pro = (curr_ce_oi - past_pro_oi) if is_support else (curr_pe_oi - past_pro_oi)
+        delta_dex_counter_cr = round(curr_counter_dex_cr - past_counter_dex_cr, 2)
+
+        # Capital deployment ratio: proportion of fresh defensive OI vs attacking OI
+        counter_abs = max(0.0, delta_oi_counter)
+        denom_oi = max(1.0, abs(delta_oi_counter) + abs(delta_oi_pro))
+        capital_deployment_ratio = round(counter_abs / denom_oi, 3)
+
+        curr_iv = float(target_data.get("iv", 14.0) or 14.0)
+        past_iv = anchor_snapshot.pe_iv if is_support else anchor_snapshot.ce_iv
+        iv_shift_pct = round(((curr_iv - past_iv) / max(past_iv, 1.0)) * 100.0, 2)
+
+        # 5. Continuous Conviction Scoring via Logistic Sigmoid
+        # Positive factors: fresh defensive capital (deployment ratio), strong rejection wick, favorable PCR
+        pcr_factor = (curr_strike_pcr - 1.0) if is_support else (1.0 - curr_strike_pcr)
+        logit = (
+            2.5 * (capital_deployment_ratio - 0.50) +
+            2.0 * (rejection_wick_ratio - 0.25) +
+            1.2 * pcr_factor
+        )
+        conviction_score = round(1.0 / (1.0 + math.exp(-max(min(logit, 8.0), -8.0))), 3)
+
+        # 6. Verdict Classification & Actionable Direction
+        spot_diff_pts = round(abs(current_spot - anchor_snapshot.spot_price), 2)
+
+        if is_support:
+            # SUPPORT RETEST EVALUATION:
+            # Condition A: Absorption / Capital Deployed -> BUY CALL BOUNCE
+            if delta_oi_counter > 0 and curr_strike_pcr >= 1.2 and (is_false_breakout or rejection_wick_ratio >= 0.25):
+                deployment_verdict = "MONEY_DEPLOYED_ABSORPTION"
+                recommended_action = "BUY_CALL_BOUNCE"
+                summary = (
+                    f"Put writers fortified 24800 (+{delta_oi_counter:.0f} OI, PCR={curr_strike_pcr:.2f}). "
+                    f"PE spiked to {curr_opt_high:.2f} and rejected with {rejection_wick_ratio*100:.1f}% top wick."
+                )
+            # Condition B: Abandonment / Breakdown -> BUY PUT WATERFALL
+            elif delta_oi_counter < 0 and curr_strike_pcr < 1.0 and curr_opt_close > (past_opt_high - 1.0):
+                deployment_verdict = "MONEY_ABANDONED_BREAKDOWN"
+                recommended_action = "BUY_PUT_WATERFALL"
+                summary = (
+                    f"Put writers fled 24800 ({delta_oi_counter:.0f} OI, PCR={curr_strike_pcr:.2f}). "
+                    f"PE sustained close at {curr_opt_close:.2f} above past high. Floor collapsed."
+                )
+            else:
+                deployment_verdict = "UNCERTAIN_CHOP"
+                recommended_action = "VETO_TRADE"
+                summary = f"Mixed signals at support (dOI={delta_oi_counter:.0f}, Wick={rejection_wick_ratio*100:.1f}%)."
+        else:
+            # RESISTANCE RETEST EVALUATION:
+            # Condition A: Call Writer Absorption -> BUY PUT BOUNCE
+            if delta_oi_counter > 0 and curr_strike_pcr <= 0.85 and (is_false_breakout or rejection_wick_ratio >= 0.25):
+                deployment_verdict = "MONEY_DEPLOYED_ABSORPTION"
+                recommended_action = "BUY_PUT_BOUNCE"
+                summary = (
+                    f"Call writers fortified ceiling (+{delta_oi_counter:.0f} OI, PCR={curr_strike_pcr:.2f}). "
+                    f"CE spiked to {curr_opt_high:.2f} and rejected with {rejection_wick_ratio*100:.1f}% top wick."
+                )
+            # Condition B: Call Squeeze / Breakout -> BUY CALL SQUEEZE
+            elif delta_oi_counter < 0 and curr_strike_pcr > 1.2 and curr_opt_close > (past_opt_high - 1.0):
+                deployment_verdict = "MONEY_ABANDONED_BREAKDOWN"
+                recommended_action = "BUY_CALL_SQUEEZE"
+                summary = (
+                    f"Call writers covered ({delta_oi_counter:.0f} OI). "
+                    f"CE sustained close at {curr_opt_close:.2f} above past high. Ceiling breached."
+                )
+            else:
+                deployment_verdict = "UNCERTAIN_CHOP"
+                recommended_action = "VETO_TRADE"
+                summary = f"Mixed signals at resistance (dOI={delta_oi_counter:.0f}, Wick={rejection_wick_ratio*100:.1f}%)."
+
+        return RetestSnapshotEvaluation(
+            timestamp=timestamp,
+            anchor_key=anchor_key,
+            zone_type=zone_type,
+            strike=strike,
+            elapsed_mins=elapsed_mins,
+            spot_current=current_spot,
+            spot_anchor=anchor_snapshot.spot_price,
+            spot_diff_pts=spot_diff_pts,
+            counter_option_type=counter_opt_type,
+            past_option_high=past_opt_high,
+            theta_decay_expected_pts=theta_decay_expected,
+            theta_adj_option_high=theta_adj_opt_high,
+            current_option_high=round(curr_opt_high, 2),
+            current_option_close=round(curr_opt_close, 2),
+            current_option_ltp=round(current_ltp, 2),
+            spike_pierced_past_high=spike_pierced,
+            rejection_wick_pts=rejection_wick_pts,
+            rejection_wick_ratio=rejection_wick_ratio,
+            is_false_breakout_confirmed=is_false_breakout,
+            delta_oi_counter=delta_oi_counter,
+            delta_oi_pro=delta_oi_pro,
+            delta_dex_counter_cr=delta_dex_counter_cr,
+            current_strike_pcr=curr_strike_pcr,
+            capital_deployment_ratio=capital_deployment_ratio,
+            iv_shift_pct=iv_shift_pct,
+            deployment_verdict=deployment_verdict,
+            conviction_score=conviction_score,
+            recommended_action=recommended_action,
+            diagnostic_summary=summary
+        )
+
