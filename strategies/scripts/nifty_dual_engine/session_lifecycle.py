@@ -247,3 +247,4 @@ class SessionLifecycleEngine:
             return False, f"THESIS_VETO: Thesis is {self.thesis.regime} (Dominance: {self.thesis.dominant_party}). All CALL entries blocked."
 
         return True, "THESIS_CONFIRMED: Trade aligns with institutional stance."
+

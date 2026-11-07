@@ -228,8 +228,12 @@ class GEXDEXExposureEngine:
         f_high = self._evaluate_net_gamma_at_spot(high, chain, dte_days)
 
         if f_low * f_high > 0:
-            # If no sign flip across range, the flip point is near the boundary with minimum net gamma
-            return low if abs(f_low) < abs(f_high) else high
+            # When Put writing dominates (f < 0), the danger floor is at the lower boundary (below spot)
+            # When Call writing dominates (f > 0), the danger ceiling is at the upper boundary (above spot)
+            if f_low < 0 and f_high < 0:
+                return low
+            else:
+                return high
 
         # Binary Search / Bisection Iteration
         for _ in range(max_iter):

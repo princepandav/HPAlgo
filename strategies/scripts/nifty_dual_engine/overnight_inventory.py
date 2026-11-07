@@ -101,31 +101,34 @@ class OvernightInventoryEngine:
             total_ce_oi += ce_oi
             total_pe_oi += pe_oi
 
-            # If spot gapped above strike k, call writers are trapped in MTM deficit
-            if opening_spot > k:
-                trapped_ce_pressure += ce_oi * (opening_spot - k)
-
-            # If spot gapped below strike k, put writers are trapped in MTM deficit
-            if opening_spot < k:
-                trapped_pe_pressure += pe_oi * (k - opening_spot)
-
         overnight_pcr = (total_pe_oi / total_ce_oi) if total_ce_oi > 0 else 1.0
         max_pain = self.calculate_max_pain(option_chain)
 
-        # Self-normalizing Trap Score in [-1.0, +1.0]
-        # > 0 = Calls Trapped (Short squeeze potential)
-        # < 0 = Puts Trapped (Long liquidation potential)
-        trap_denom = trapped_ce_pressure + trapped_pe_pressure
-        if trap_denom > 0:
-            norm_trap_score = (trapped_ce_pressure - trapped_pe_pressure) / trap_denom
-        else:
-            norm_trap_score = 0.0
-
-        if norm_trap_score > 0.20:
+        # Gap-Breached Trapped Pressure Analysis
+        # When market gaps up, overnight Call writers at strikes <= opening_spot are breached
+        # When market gaps down, overnight Put writers at strikes >= opening_spot are breached
+        if gap_pts > 10.0:
+            for item in option_chain:
+                k = float(item.get("strike", 0.0))
+                ce_oi = float((item.get("ce", {}) or {}).get("oi", 0.0))
+                if k <= opening_spot:
+                    trapped_ce_pressure += ce_oi * max(10.0, opening_spot - k)
+            trapped_pe_pressure = 0.0
+            norm_trap_score = min(1.0, gap_pts / 50.0)
             bias = "CALLS_TRAPPED"
-        elif norm_trap_score < -0.20:
+        elif gap_pts < -10.0:
+            for item in option_chain:
+                k = float(item.get("strike", 0.0))
+                pe_oi = float((item.get("pe", {}) or {}).get("oi", 0.0))
+                if k >= opening_spot:
+                    trapped_pe_pressure += pe_oi * max(10.0, k - opening_spot)
+            trapped_ce_pressure = 0.0
+            norm_trap_score = max(-1.0, gap_pts / 50.0)
             bias = "PUTS_TRAPPED"
         else:
+            trapped_ce_pressure = 0.0
+            trapped_pe_pressure = 0.0
+            norm_trap_score = 0.0
             bias = "BALANCED"
 
         profile = OvernightInventoryProfile(
@@ -146,3 +149,4 @@ class OvernightInventoryEngine:
 
         self.profile = profile
         return profile
+
