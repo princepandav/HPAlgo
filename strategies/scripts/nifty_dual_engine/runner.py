@@ -41,7 +41,9 @@ try:
         TradePosition,
         TradeLogEntry,
         DayState,
-        TradeSignal
+        TradeSignal,
+        OvernightInventoryProfile,
+        SessionThesis
     )
     from .futures_engine import FuturesPriceOIEngine
     from .fuel_engine import ConsolidationFuelEngine
@@ -49,6 +51,9 @@ try:
     from .sweep_engine import RetestSweepEngine
     from .risk_engine import InstitutionalRiskEngine
     from .data_feed import DualEngineDataFeed
+    from .gex_dex_engine import GEXDEXExposureEngine, MarketExposureProfile
+    from .overnight_inventory import OvernightInventoryEngine
+    from .session_lifecycle import SessionLifecycleEngine
 except ImportError:
     from config import EngineConfig
     from models import (
@@ -58,7 +63,9 @@ except ImportError:
         TradePosition,
         TradeLogEntry,
         DayState,
-        TradeSignal
+        TradeSignal,
+        OvernightInventoryProfile,
+        SessionThesis
     )
     from futures_engine import FuturesPriceOIEngine
     from fuel_engine import ConsolidationFuelEngine
@@ -66,6 +73,9 @@ except ImportError:
     from sweep_engine import RetestSweepEngine
     from risk_engine import InstitutionalRiskEngine
     from data_feed import DualEngineDataFeed
+    from gex_dex_engine import GEXDEXExposureEngine, MarketExposureProfile
+    from overnight_inventory import OvernightInventoryEngine
+    from session_lifecycle import SessionLifecycleEngine
 
 # Configure structured logging
 logger = logging.getLogger("NiftyDualEngineRunner")
@@ -120,6 +130,14 @@ class NiftyDualEngineRunner:
         self.sweep_engine = RetestSweepEngine(self.config)
         self.risk_engine = InstitutionalRiskEngine(self.config)
 
+        # Quantitative GEX & DEX Engine (Zero Static Thresholds)
+        lot_size = getattr(self.config, "lot_size", 65)
+        self.gex_dex_engine = GEXDEXExposureEngine(lot_size=lot_size)
+        self.latest_gex_dex: Optional[MarketExposureProfile] = None
+
+        # Multi-Phase Session Lifecycle Engine (09:15 Scan -> 09:30 Thesis Lock -> Confirmation)
+        self.session_lifecycle = SessionLifecycleEngine(strike_step=self.config.strike_step)
+
         # Intraday State Containers
         self.day_state = DayState(date=datetime.now().strftime("%Y-%m-%d"))
         self.active_position: Optional[TradePosition] = None
@@ -146,11 +164,14 @@ class NiftyDualEngineRunner:
         now = current_time or datetime.now()
         logger.info(f"[*] Executing Phase 1: 09:15 Session Reset for {now.strftime('%Y-%m-%d')}")
 
-        # Reset all 5 engines
+        # Reset all core engines
         self.futures_engine.reset_session()
         self.fuel_engine.reset_session()
         self.cluster_engine.reset_session()
         self.sweep_engine.reset_session()
+        self.gex_dex_engine.reset_session()
+        self.session_lifecycle.reset_session(now.strftime("%Y-%m-%d"))
+        self.latest_gex_dex = None
 
         # Reset Day State
         self.day_state = DayState(date=now.strftime("%Y-%m-%d"))
@@ -164,6 +185,23 @@ class NiftyDualEngineRunner:
         fut_q = self.data_feed.get_futures_quote()
         self.futures_engine.reset_session(opening_price=fut_q.get("ltp", 0.0), opening_oi=fut_q.get("oi", 0.0))
         logger.info(f"[+] Base Opening Futures Locked: Price={fut_q.get('ltp')}, OI={fut_q.get('oi')}")
+
+        # Execute 09:15 Overnight Inventory & Trap Scan
+        try:
+            spot_ltp, opening_chain = self.data_feed.get_option_chain(self.weekly_expiry, strike_count=10, with_greeks=True)
+            spot_q = self.data_feed.get_spot_quote()
+            open_spot = spot_q.get("open", spot_ltp)
+            prev_close = spot_q.get("close", open_spot)
+            overnight_prof = self.session_lifecycle.ingest_opening_baseline(
+                now, open_spot, prev_close, opening_chain
+            )
+            logger.info(
+                f"[+] 09:15 Overnight Scan: Gap={overnight_prof.gap_pts:+.1f} pts ({overnight_prof.gap_pct:+.2f}%) "
+                f"| MaxPain={overnight_prof.max_pain_strike:.0f} | Bias={overnight_prof.overnight_bias} "
+                f"| TrapScore={overnight_prof.normalized_trap_score:+.2f}"
+            )
+        except Exception as e:
+            logger.warning(f"Could not complete 09:15 overnight scan: {e}")
 
         # Mid-Session Warmup: If started after 09:30 AM, preload historical 3m bars to seed morning anchors
         if now.time() > dt_time(9, 30):
@@ -275,6 +313,28 @@ class NiftyDualEngineRunner:
         # 5. Component 3: 5-Strike Cluster PCR Dominance (Phase 5)
         cluster_metrics = self.cluster_engine.calculate_cluster_metrics(spot_close, chain)
 
+        # 6. Component 4: Quantitative GEX & DEX Exposure Matrix (Adaptive ML Greeks)
+        gex_dex_prof = self.gex_dex_engine.evaluate(timestamp, spot_close, chain)
+        self.latest_gex_dex = gex_dex_prof
+
+        # 7. Component 5: Multi-Phase Session Lifecycle State Machine (09:15 Scan -> 09:30 Thesis Lock)
+        was_locked_before = self.session_lifecycle.is_thesis_locked
+        lifecycle_phase, thesis = self.session_lifecycle.update_lifecycle_state(
+            timestamp, spot_close, chain, gex_dex_prof, self.weekly_expiry or ""
+        )
+        if not was_locked_before and self.session_lifecycle.is_thesis_locked and thesis:
+            logger.info("=" * 70)
+            logger.info(
+                f"[INSTITUTIONAL THESIS LOCKED AT {thesis.timestamp.strftime('%H:%M:%S')}]\n"
+                f"  - Working Regime   : {thesis.regime} (Dominant: {thesis.dominant_party})\n"
+                f"  - Overnight Context: {thesis.overnight_trap_context} | Morning: {thesis.morning_commitment}\n"
+                f"  - Support Fortress : Strike {thesis.fortress_support_strike:.0f} PE | LTP={thesis.support_option_ltp:.2f} ({thesis.support_option_symbol})\n"
+                f"  - Resistance Wall  : Strike {thesis.fortress_resistance_strike:.0f} CE | LTP={thesis.resistance_option_ltp:.2f} ({thesis.resistance_option_symbol})\n"
+                f"  - Channel Width    : {thesis.corridor_width_pts:.1f} pts\n"
+                f"  - Strategy Directive: {thesis.strategy_directive}"
+            )
+            logger.info("=" * 70)
+
         # Strategic Regime Diagnostic Log every 3M bar
         nearest_str = "None"
         if self.sweep_engine.anchors:
@@ -297,12 +357,25 @@ class NiftyDualEngineRunner:
             f"| Nearest Anchor: {nearest_str}"
         )
 
+        # GEX / DEX Telemetry Diagnostic Log
+        logger.info(
+            f"[GEX/DEX TELEMETRY {timestamp.strftime('%H:%M')}] "
+            f"Writer DEX=₹{gex_dex_prof.net_writer_dex_cr:+,.0f} Cr (Z={gex_dex_prof.dex_zscore:+.1f}) | "
+            f"Net GEX=₹{gex_dex_prof.net_gex_cr:+,.0f} Cr (Z={gex_dex_prof.gex_zscore:+.1f}) | "
+            f"Flip={gex_dex_prof.zero_gamma_flip:.1f} | CGM={gex_dex_prof.center_of_gamma_mass:.0f} | "
+            f"Walls=[Put: {gex_dex_prof.put_wall_strike:.0f} / Call: {gex_dex_prof.call_wall_strike:.0f}] | "
+            f"Prob=[Bull: {gex_dex_prof.p_bullish_conviction:.1%} / Bear: {gex_dex_prof.p_bearish_conviction:.1%}] | "
+            f"State={gex_dex_prof.regime_state}"
+        )
+
         return {
             "timestamp": timestamp,
             "fut_state": fut_state,
             "fuel_box": fuel_box,
             "cluster_metrics": cluster_metrics,
-            "discovered_anchor": discovered_anchor
+            "discovered_anchor": discovered_anchor,
+            "gex_dex_profile": gex_dex_prof,
+            "session_thesis": thesis
         }
 
     # --------------------------------------------------------------------------
@@ -435,6 +508,31 @@ class NiftyDualEngineRunner:
                     f"(Current Cluster PCR={cluster_metrics.get('cluster_pcr', 1.0):.2f}, Threshold {req_str})."
                 )
                 continue
+
+            # Gate 3.1: Institutional Session Thesis Gatekeeper
+            thesis_allowed, thesis_reason = self.session_lifecycle.is_trade_allowed_by_thesis(f"BUY_{option_type}")
+            if not thesis_allowed:
+                logger.warning(f"[GATE 3.1 VETO: INSTITUTIONAL THESIS] {thesis_reason}")
+                continue
+
+            # Gate 3.2: GEX / DEX Adaptive Exposure Gatekeeper
+            if self.latest_gex_dex:
+                # Zero Gamma Flip check: if spot is below Zero Flip, Calls are vetoed to avoid waterfall cascade
+                if option_type == "CE" and spot_1m_close < self.latest_gex_dex.zero_gamma_flip:
+                    logger.warning(
+                        f"[GATE 3.2 VETO: GEX ZERO FLIP] Spot ({spot_1m_close:.1f}) is below Zero Gamma Flip ({self.latest_gex_dex.zero_gamma_flip:.1f}). "
+                        f"Dealers net short gamma (Waterfall cascade risk). All Call entries vetoed."
+                    )
+                    continue
+
+                # Adaptive conviction check: require P >= 0.35 (normalized continuous probability)
+                p_conv = self.latest_gex_dex.p_bullish_conviction if option_type == "CE" else self.latest_gex_dex.p_bearish_conviction
+                if p_conv < 0.35:
+                    logger.warning(
+                        f"[GATE 3.3 VETO: ADAPTIVE PROBABILITY] Insufficient institutional conviction for {option_type}: "
+                        f"P={p_conv:.1%} < 35.0% adaptive baseline. Trade blocked."
+                    )
+                    continue
 
             # All 4 Gates Passed: Construct Trade Signal!
             self.trade_counter += 1

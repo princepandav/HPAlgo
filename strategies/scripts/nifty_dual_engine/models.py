@@ -163,3 +163,40 @@ class DayState:
     consecutive_losses: int = 0
     active_position: Optional[TradePosition] = None
 
+
+@dataclass
+class OvernightInventoryProfile:
+    """Overnight inventory analysis computed at 09:15 AM."""
+    timestamp: datetime
+    opening_spot: float
+    prev_close_spot: float
+    gap_pts: float
+    gap_pct: float
+    max_pain_strike: float
+    total_overnight_ce_oi: float
+    total_overnight_pe_oi: float
+    overnight_pcr: float
+    trapped_ce_pressure: float
+    trapped_pe_pressure: float
+    normalized_trap_score: float  # Bounded [-1.0, +1.0]: >0 = Calls trapped (Squeeze), <0 = Puts trapped (Liquidation)
+    overnight_bias: str           # "CALLS_TRAPPED", "PUTS_TRAPPED", "BALANCED"
+
+
+@dataclass
+class SessionThesis:
+    """Institutional thesis locked at 09:30 AM based on 09:15-09:30 positioning."""
+    timestamp: datetime
+    regime: str                   # "TRENDING_BULLISH", "TRENDING_BEARISH", "PINNED_RANGE"
+    dominant_party: str           # "PUT_WRITERS", "CALL_WRITERS", "STRADDLE_SELLERS"
+    fortress_support_strike: float
+    fortress_resistance_strike: float
+    support_option_symbol: str
+    resistance_option_symbol: str
+    support_option_ltp: float
+    resistance_option_ltp: float
+    corridor_width_pts: float
+    overnight_trap_context: str
+    morning_commitment: str       # e.g., "CALLS_UNWINDING / PUTS_RAMPING"
+    strategy_directive: str       # "ONLY_BUY_CALLS", "ONLY_BUY_PUTS", "RANGE_BOUND_FADE"
+    is_locked: bool = False
+
