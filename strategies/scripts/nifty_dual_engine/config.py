@@ -99,17 +99,32 @@ class EngineConfig:
     normal_prob_alloc_cap: float = 0.50         # 50% capital allocation cap (Tier-2)
     max_contracts_per_trade: int = 6            # Base cap for 1L (scales with capital)
 
-    # Stop-Loss Constraints
-    min_sl_floor_pts: float = 4.5               # Minimum 4.5 pts floor to absorb spread noise
-    max_option_sl_ceiling_pts: float = 16.0     # Maximum 16.0 pts ceiling for structural room
+    # Stop-Loss Constraints & Dynamic Percentage Bounds (No Static Points)
+    enable_dynamic_pct_sl: bool = True          # When True, SL bounds scale as percentage of premium
+    sl_pct_floor_ratio: float = 0.06            # Dynamic SL Floor = 6.0% of Option LTP
+    sl_pct_ceiling_ratio: float = 0.16          # Dynamic SL Ceiling = 16.0% of Option LTP
+    min_sl_floor_pts: float = 4.5               # Baseline fallback floor
+    max_option_sl_ceiling_pts: float = 16.0     # Baseline fallback ceiling
     max_option_sl_pct: float = 0.12             # Max 12% of option LTP
     structural_breakout_buffer: float = 5.0     # Buffer below 3m candle low for breakouts
 
     # Pure 1:3 Target & Breakeven Shield Rules
-    pure_strict_3r_mode: bool = True            # Pure 1:3 execution mode (Zero 75/25 split)
+    pure_strict_3r_mode: bool = True            # Pure 1:3 baseline execution mode
     be_trigger_r: float = 2.0                   # Trail SL to BE once unrealized profit >= +2.0R
-    be_shield_pts: float = 1.5                  # Entry + 1.5 pts (guarantees net green after STT/tax)
-    trail_milestone_r: float = 3.0              # Strict 1:3 Target Milestone (100% exit)
+    be_shield_pts: float = 1.5                  # Fallback static points
+    be_cushion_pct: float = 0.012               # Dynamic BE Cushion = 1.2% of entry premium (replaces static 1.5 pts)
+    trail_milestone_r: float = 3.0              # Strict 1:3 Target Milestone
+
+    # Upgrade 3: Delta-Weighted Lot Allocation (Standardizes Index Rupee Exposure)
+    enable_delta_weighted_sizing: bool = True
+    reference_atm_delta: float = 0.50           # Base reference ATM delta
+
+    # Upgrade 4: Gamma Acceleration Target Expansion (Windfall Trend Capture)
+    enable_gamma_expansion: bool = True         # When in deep positive gamma rally, expand target
+    gamma_runner_pct: float = 0.30              # 30% left as runner (70% booked at +3.0R)
+    gamma_expansion_min_p_conviction: float = 0.65 # P_bull/bear >= 65% required for expansion
+    gamma_runner_r_target: float = 5.0          # Expanded runner target (+5.0R)
+    gamma_runner_trail_r_distance: float = 1.5  # Trail runner 1.5R behind peak high
 
     # Legacy / Alternate Trailing Parameters (preserved for counterfactuals)
     trail_milestone_lock_r: float = 2.2

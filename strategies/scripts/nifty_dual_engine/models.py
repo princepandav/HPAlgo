@@ -209,6 +209,17 @@ class TradePosition:
     r_multiple: float = 0.0
     exit_reason: str = ""  # "3R_TARGET", "BREAKEVEN_SHIELD", "HARD_SL", "EOD_SQUAREOFF"
     active: bool = True
+    # Upgrade 3 & 4: Delta-Weighted Allocation & Gamma Target Expansion
+    delta_at_entry: float = 0.50
+    delta_exposure_shares: float = 0.0
+    is_gamma_expansion_active: bool = False
+    partial_3r_booked: bool = False
+    booked_contracts: int = 0
+    booked_pnl_inr: float = 0.0
+    runner_contracts: int = 0
+    runner_target_price: float = 0.0
+    trade_high: float = 0.0
+    trade_low: float = 0.0
 
 
 @dataclass

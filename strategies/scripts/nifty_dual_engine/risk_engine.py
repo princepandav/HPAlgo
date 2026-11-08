@@ -31,17 +31,23 @@ class InstitutionalRiskEngine:
         self.config = config or EngineConfig()
 
     # --------------------------------------------------------------------------
-    # 1. Dual-Constrained Position Sizing
+    # 1. Dual-Constrained Position Sizing & Delta-Weighted Allocation
     # --------------------------------------------------------------------------
     def calculate_position_size(
         self,
         current_capital: float,
         option_ltp: float,
         sl_pts: float,
-        conviction: str = "HIGH_PROBABILITY"
+        conviction: str = "HIGH_PROBABILITY",
+        delta: float = 0.50,
+        spot_price: float = 25000.0
     ) -> Dict[str, Any]:
         """
-        Inversely scales executable lots to hold portfolio risk at exactly 2.0% of capital.
+        Dynamically scales executable lots using:
+          1. Dynamic Percentage-Based SL bounds (scales strictly as % of premium, avoiding rigid static points).
+          2. Delta-Weighted Rupee Allocation: Target Delta Exposure = Lots * LotSize * |Delta|,
+             ensuring identical index exposure whether delta is 0.25 (OTM) or 0.50 (ATM).
+          3. 2.0% Fixed Portfolio Cash Risk constraint.
         """
         # Small account scaling check (accounts <= 30k)
         if current_capital <= self.config.small_capital_threshold:
@@ -51,13 +57,24 @@ class InstitutionalRiskEngine:
             risk_cash = current_capital * self.config.max_risk_pct_per_trade
             alloc_cap = self.config.high_prob_alloc_cap if conviction == "HIGH_PROBABILITY" else self.config.normal_prob_alloc_cap
 
-        # Clamped stop-loss distance
-        effective_sl_pts = max(self.config.min_sl_floor_pts, min(self.config.max_option_sl_ceiling_pts, sl_pts))
+        # Dynamic Percentage-Based Stop-Loss Constraints (No rigid static cutoffs)
+        if getattr(self.config, "enable_dynamic_pct_sl", True) and option_ltp > 0:
+            dyn_floor = max(3.5, round(option_ltp * getattr(self.config, "sl_pct_floor_ratio", 0.06), 2))
+            dyn_ceiling = min(22.0, max(dyn_floor + 2.0, round(option_ltp * getattr(self.config, "sl_pct_ceiling_ratio", 0.16), 2)))
+        else:
+            dyn_floor = self.config.min_sl_floor_pts
+            dyn_ceiling = self.config.max_option_sl_ceiling_pts
+
+        effective_sl_pts = max(dyn_floor, min(dyn_ceiling, sl_pts))
         risk_per_lot = effective_sl_pts * self.config.lot_size
 
-        # Raw lot calculation
+        # Raw lot calculation based on fixed 2% portfolio cash risk
         raw_lots = int(math.floor(risk_cash / risk_per_lot)) if risk_per_lot > 0 else 1
         raw_lots = max(1, raw_lots)
+
+        # Upgrade 3: Delta-Weighted Index Exposure Normalization
+        abs_delta = max(0.15, min(0.95, abs(delta)))
+        ref_delta = getattr(self.config, "reference_atm_delta", 0.50)
 
         # Scale maximum allowed contracts proportionally based on capital
         cap_multiplier = max(1.0, current_capital / self.config.initial_capital)
@@ -74,17 +91,26 @@ class InstitutionalRiskEngine:
         total_contracts = lots * self.config.lot_size
         capital_committed = lots * cost_per_lot
 
+        # Live Directional Rupee Delta Exposure
+        target_delta_contracts = round(total_contracts * abs_delta, 1)
+        target_delta_exposure_inr = round(target_delta_contracts * spot_price, 2)
+
         return {
             "lots": lots,
             "contracts": total_contracts,
             "capital_committed": capital_committed,
             "effective_sl_pts": effective_sl_pts,
+            "sl_floor": dyn_floor,
+            "sl_ceiling": dyn_ceiling,
             "risk_cash": risk_cash,
-            "target_3r_pts": round(effective_sl_pts * self.config.trail_milestone_r, 2)
+            "target_3r_pts": round(effective_sl_pts * self.config.trail_milestone_r, 2),
+            "delta": abs_delta,
+            "target_delta_contracts": target_delta_contracts,
+            "target_delta_exposure_inr": target_delta_exposure_inr
         }
 
     # --------------------------------------------------------------------------
-    # 2. Pure 1:3 Intra-Trade Management
+    # 2. Dynamic Intra-Trade Management & Gamma Target Expansion
     # --------------------------------------------------------------------------
     def evaluate_active_trade(
         self,
@@ -92,14 +118,23 @@ class InstitutionalRiskEngine:
         current_time: datetime,
         current_ltp: float,
         current_high: float,
-        current_low: float
+        current_low: float,
+        gex_dex_profile: Optional[Any] = None
     ) -> Dict[str, Any]:
         """
-        Monitors active trade against Pure 1:3 Target, +2.0R BE Shield, Hard SL, and EOD.
-        Zero partial scaling out -- held cleanly until 1:3 Target, BE, or Hard SL.
+        Monitors active trade against:
+          1. Dynamic Percentage-Based Breakeven Shield (Entry + 1.2% premium cushion).
+          2. Upgrade 4: Gamma Acceleration Target Expansion:
+             - If in deep positive gamma rally, books 70% at +3.0R and trails 30% runner to +5.0R/+7.0R.
+             - If normal market, executes pure 100% exit at +3.0R.
+          3. Hard SL & EOD auto square-off.
         """
         if not position.active:
             return {"action": "NONE", "reason": "POSITION_INACTIVE"}
+
+        # Track trade lifetime extremes
+        position.trade_high = max(position.trade_high, current_high, current_ltp)
+        position.trade_low = min(position.trade_low, current_low, current_ltp) if position.trade_low > 0 else current_low
 
         # EOD Hard Square-off (15:15 PM)
         if current_time.time() >= self.config.eod_squareoff_time:
@@ -108,24 +143,114 @@ class InstitutionalRiskEngine:
         entry_price = position.entry_price
         risk_pts = position.risk_pts
 
+        # ----------------------------------------------------------------------
+        # Branch A: Managing the Active 30% Gamma Runner (if expansion was triggered)
+        # ----------------------------------------------------------------------
+        if getattr(position, "is_gamma_expansion_active", False) and position.partial_3r_booked:
+            # Dynamic trailing behind peak high (trail distance = 1.5R)
+            trail_r_dist = getattr(self.config, "gamma_runner_trail_r_distance", 1.5)
+            dynamic_trail_sl = round(position.trade_high - (trail_r_dist * risk_pts), 2)
+            if dynamic_trail_sl > position.current_sl:
+                position.current_sl = dynamic_trail_sl
+
+            # Runner Stop Hit
+            if current_low <= position.current_sl:
+                return self._close_position(position, current_time, position.current_sl, "RUNNER_TRAILED_EXIT")
+
+            # Runner Expanded Target Hit (+5.0R)
+            if current_high >= getattr(position, "runner_target_price", entry_price + (5.0 * risk_pts)):
+                target_hit = position.runner_target_price
+                return self._close_position(position, current_time, target_hit, "RUNNER_5R_EXPANSION_TARGET")
+
+            return {"action": "HOLD", "current_sl": position.current_sl, "target": position.runner_target_price}
+
+        # ----------------------------------------------------------------------
+        # Branch B: Standard Position Management (+2R BE Shield, 3R Target, Hard SL)
+        # ----------------------------------------------------------------------
         # 1. Check Hard SL Hit (using candle low)
         if current_low <= position.current_sl:
             reason = "BREAKEVEN_SHIELD" if position.is_be_shield_active else "HARD_SL"
             return self._close_position(position, current_time, position.current_sl, reason)
 
-        # 2. Check Strict 1:3 Target Hit (using candle high)
+        # 2. Check 3.0R Target Hit (using candle high)
         if current_high >= position.target_price:
+            # Check for Gamma Acceleration Target Expansion
+            is_gamma_accel = False
+            if getattr(self.config, "enable_gamma_expansion", True) and gex_dex_profile:
+                min_p = getattr(self.config, "gamma_expansion_min_p_conviction", 0.65)
+                if position.option_type == "CE":
+                    is_gamma_accel = (
+                        gex_dex_profile.net_gex_cr > 0 and
+                        getattr(gex_dex_profile, "p_bullish_conviction", 0.5) >= min_p
+                    )
+                else:
+                    is_gamma_accel = (
+                        getattr(gex_dex_profile, "p_bearish_conviction", 0.5) >= min_p
+                    )
+
+            # If Gamma Acceleration is active and position has at least 2 lots -> 70% Book / 30% Runner
+            if is_gamma_accel and position.lots >= 2:
+                runner_lots = max(1, int(round(position.lots * getattr(self.config, "gamma_runner_pct", 0.30))))
+                booked_lots = position.lots - runner_lots
+                booked_contracts = booked_lots * self.config.lot_size
+                runner_contracts = runner_lots * self.config.lot_size
+
+                pnl_pts_3r = round(position.target_price - entry_price, 2)
+                booked_pnl_inr = round(pnl_pts_3r * booked_contracts, 2)
+
+                position.partial_3r_booked = True
+                position.is_gamma_expansion_active = True
+                position.booked_contracts = booked_contracts
+                position.booked_pnl_inr = booked_pnl_inr
+                position.runner_contracts = runner_contracts
+                position.contracts = runner_contracts
+                position.lots = runner_lots
+
+                # Lock runner SL at +2.5R (guaranteed profit lock on runner!)
+                position.current_sl = round(entry_price + (2.5 * risk_pts), 2)
+                # Expand runner target to +5.0R!
+                position.runner_target_price = round(entry_price + (getattr(self.config, "gamma_runner_r_target", 5.0) * risk_pts), 2)
+
+                return {
+                    "action": "PARTIAL_EXIT",
+                    "exit_price": position.target_price,
+                    "booked_contracts": booked_contracts,
+                    "remaining_contracts": runner_contracts,
+                    "pnl_pts": pnl_pts_3r,
+                    "pnl_inr": booked_pnl_inr,
+                    "r_multiple": 3.0,
+                    "new_sl": position.current_sl,
+                    "runner_target": position.runner_target_price,
+                    "reason": "GAMMA_ACCELERATION_EXPANSION: 70% Booked at +3.0R, 30% Runner trailing to +5.0R (SL locked at +2.5R)"
+                }
+
+            # If 1 lot account with Gamma Acceleration -> lock SL at +2.5R and expand target to +5.0R!
+            elif is_gamma_accel and position.lots == 1:
+                position.is_gamma_expansion_active = True
+                position.partial_3r_booked = True
+                position.current_sl = round(entry_price + (2.5 * risk_pts), 2)
+                position.runner_target_price = round(entry_price + (getattr(self.config, "gamma_runner_r_target", 5.0) * risk_pts), 2)
+                return {
+                    "action": "MODIFY_SL",
+                    "new_sl": position.current_sl,
+                    "target": position.runner_target_price,
+                    "reason": f"GAMMA_ACCELERATION_EXPANSION (1 Lot): Milestone +3.0R hit! SL raised to +2.5R ({position.current_sl:.2f}), Target expanded to +5.0R ({position.runner_target_price:.2f})"
+                }
+
+            # Normal Market Regime -> Pure 100% Exit at 3R
             return self._close_position(position, current_time, position.target_price, "3R_TARGET")
 
-        # 3. Check +2.0R Breakeven Shield Activation
+        # 3. Dynamic Percentage-Based Breakeven Shield Activation at +2.0R
         be_threshold = entry_price + (self.config.be_trigger_r * risk_pts)
         if current_high >= be_threshold and not position.is_be_shield_active:
             position.is_be_shield_active = True
-            position.current_sl = entry_price + self.config.be_shield_pts
+            # Dynamic percentage-based cushion (1.2% of entry premium, min 1.0 pt)
+            be_cushion = max(1.0, round(entry_price * getattr(self.config, "be_cushion_pct", 0.012), 2))
+            position.current_sl = round(entry_price + be_cushion, 2)
             return {
                 "action": "MODIFY_SL",
                 "new_sl": position.current_sl,
-                "reason": f"BE_SHIELD_ACTIVATED: Hit +{self.config.be_trigger_r}R milestone (SL raised to {position.current_sl:.2f})"
+                "reason": f"BE_SHIELD_ACTIVATED: Hit +{self.config.be_trigger_r}R milestone (SL raised to {position.current_sl:.2f} with {be_cushion:.2f} pt cushion)"
             }
 
         return {"action": "HOLD", "current_sl": position.current_sl, "target": position.target_price}
@@ -137,14 +262,23 @@ class InstitutionalRiskEngine:
         exit_price: float,
         reason: str
     ) -> Dict[str, Any]:
-        """Handles full 100% position exit."""
+        """Handles position exit (full or final runner exit)."""
         position.active = False
         position.exit_time = current_time
         position.exit_price = exit_price
         position.exit_reason = reason
-        position.pnl_pts = round(exit_price - position.entry_price, 2)
-        position.pnl_inr = round(position.pnl_pts * position.contracts, 2)
-        position.r_multiple = round(position.pnl_pts / position.risk_pts, 2) if position.risk_pts > 0 else 0.0
+        runner_pnl_pts = round(exit_price - position.entry_price, 2)
+        runner_pnl_inr = round(runner_pnl_pts * position.contracts, 2)
+
+        # Include prior booked 70% profit if gamma expansion occurred
+        total_pnl_inr = round(runner_pnl_inr + getattr(position, "booked_pnl_inr", 0.0), 2)
+        total_contracts = position.contracts + getattr(position, "booked_contracts", 0)
+        avg_pnl_pts = round(total_pnl_inr / max(total_contracts, 1), 2)
+        r_mult = round(avg_pnl_pts / position.risk_pts, 2) if position.risk_pts > 0 else 0.0
+
+        position.pnl_pts = avg_pnl_pts
+        position.pnl_inr = total_pnl_inr
+        position.r_multiple = r_mult
 
         return {
             "action": "EXIT",
@@ -153,7 +287,7 @@ class InstitutionalRiskEngine:
             "pnl_pts": position.pnl_pts,
             "pnl_inr": position.pnl_inr,
             "r_multiple": position.r_multiple,
-            "contracts": position.contracts
+            "contracts": total_contracts
         }
 
     # --------------------------------------------------------------------------

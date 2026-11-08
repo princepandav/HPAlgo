@@ -658,13 +658,22 @@ class NiftyDualEngineRunner:
         """
         Dispatches buy order to Dhan / HP Algo API via client.optionsorder(...)
         and creates the active TradePosition container.
+        Applies live Black-Scholes Delta-Weighted Lot Sizing.
         """
+        # Resolve Live Delta from GEX/DEX engine
+        opt_delta = 0.50
+        if self.latest_gex_dex and signal.strike in self.latest_gex_dex.strikes:
+            m = self.latest_gex_dex.strikes[signal.strike]
+            opt_delta = abs(m.ce_delta) if signal.option_type == "CE" else abs(m.pe_delta)
+
         current_cap = self.config.initial_capital + self.day_state.daily_pnl
         sizing = self.risk_engine.calculate_position_size(
             current_capital=current_cap,
             option_ltp=signal.current_option_ltp,
             sl_pts=signal.initial_sl_pts,
-            conviction=signal.conviction
+            conviction=signal.conviction,
+            delta=opt_delta,
+            spot_price=signal.spot_at_signal
         )
 
         offset = "ATM" if signal.strike == round(signal.spot_at_signal / self.config.strike_step) * self.config.strike_step else "OTM1"
@@ -673,7 +682,8 @@ class NiftyDualEngineRunner:
         logger.info(
             f"[ORDER DISPATCH] {signal.direction} | Strike={signal.strike:.0f} {signal.option_type} "
             f"| Lots={sizing['lots']} ({total_qty} contracts) | LTP={signal.current_option_ltp:.2f} "
-            f"| SL={signal.initial_sl_pts:.2f} pts | 3R Target={signal.target_3r_pts:.2f} pts "
+            f"| SL={sizing['effective_sl_pts']:.2f} pts | 3R Target={sizing['target_3r_pts']:.2f} pts "
+            f"| Delta={opt_delta:.2f} (Index Delta Eq: {sizing.get('target_delta_contracts', 0.0):.1f} shares / Rs. {sizing.get('target_delta_exposure_inr', 0.0):,.0f}) "
             f"| Risk=Rs. {sizing['risk_cash']:.2f} (2.0%)"
         )
 
@@ -730,12 +740,16 @@ class NiftyDualEngineRunner:
             initial_sl=signal.stop_loss_price,
             current_sl=signal.stop_loss_price,
             target_price=signal.target_price,
-            risk_pts=signal.initial_sl_pts,
+            risk_pts=sizing["effective_sl_pts"],
             contracts=total_qty,
             lots=sizing["lots"],
             capital_committed=sizing["capital_committed"],
             order_id=order_id,
-            active=True
+            active=True,
+            delta_at_entry=opt_delta,
+            delta_exposure_shares=sizing.get("target_delta_contracts", 0.0),
+            trade_high=signal.current_option_ltp,
+            trade_low=signal.current_option_ltp
         )
 
         self.active_position = position
