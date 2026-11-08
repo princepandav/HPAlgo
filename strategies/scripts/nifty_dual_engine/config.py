@@ -95,6 +95,7 @@ class EngineConfig:
     # Module 9: Institutional Risk, Capital Allocation & Pure 1:3 Execution Engine
     # --------------------------------------------------------------------------
     max_risk_pct_per_trade: float = 0.02        # Fixed 2.0% risk per trade
+    risk_per_trade_pct: float = 0.02            # Backward compatibility alias
     high_prob_alloc_cap: float = 0.70           # 70% capital allocation cap (Tier-1)
     normal_prob_alloc_cap: float = 0.50         # 50% capital allocation cap (Tier-2)
     max_contracts_per_trade: int = 6            # Base cap for 1L (scales with capital)

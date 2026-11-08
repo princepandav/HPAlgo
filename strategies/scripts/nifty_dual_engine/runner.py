@@ -883,7 +883,7 @@ class NiftyDualEngineRunner:
         logger.info(
             f"[*] Master Strategy Parameters Loaded:\n"
             f"    - Initial Capital : Rs. {self.config.initial_capital:,.2f}\n"
-            f"    - Risk Per Trade  : {self.config.risk_per_trade_pct*100:.1f}%\n"
+            f"    - Risk Per Trade  : {self.config.max_risk_pct_per_trade*100:.1f}%\n"
             f"    - Risk-Reward     : Pure 1:{self.config.trail_milestone_r:.0f} (Zero partial scaling)\n"
             f"    - SL Bounds       : {self.config.min_sl_floor_pts:.1f} pts floor to {self.config.max_option_sl_ceiling_pts:.1f} pts ceiling\n"
             f"    - Trading Window  : {self.config.trading_start_time.strftime('%H:%M')} to {self.config.trading_end_time.strftime('%H:%M')} IST\n"
