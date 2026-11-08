@@ -355,7 +355,8 @@ class NiftyDualEngineRunner:
                 nearest_str = f"{nearest_a.zone_type} {nearest_a.strike:.0f}{tgt} @ {nearest_a.s_past:.1f} (dist: {dist:+.1f} pts)"
 
         box_info = f"Range={fuel_box.range_pts:.1f} pts ({fuel_box.num_bars} bars, {'LOADED' if fuel_box.is_fuel_sufficient else 'BUILDING'})" if fuel_box else "N/A"
-        fut_info = f"{fut_state['regime']} (Price={fut_state.get('current_price', 0.0):.1f}, dOI={fut_state.get('delta_oi', 0.0):+,.0f})"
+        fut_price_val = fut_state.get("fut_price", fut_state.get("current_price", 0.0))
+        fut_info = f"{fut_state['regime']} (Price={fut_price_val:.1f}, dOI={fut_state.get('delta_oi', 0.0):+,.0f})"
         pcr_info = f"Cluster={cluster_metrics.get('cluster_pcr', 1.0):.2f} | ATM={cluster_metrics.get('atm_pcr', 1.0):.2f}"
 
         logger.info(
