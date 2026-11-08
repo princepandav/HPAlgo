@@ -35,6 +35,14 @@ from nifty_dual_engine.runner import NiftyDualEngineRunner
 
 
 def main():
+    # Ensure Windows console streams handle UTF-8 and ignore encoding errors gracefully
+    if hasattr(sys.stdout, "reconfigure"):
+        try:
+            sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+            sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
     # Suppress verbose httpx request polling logs
     import logging
     logging.getLogger("httpx").setLevel(logging.WARNING)

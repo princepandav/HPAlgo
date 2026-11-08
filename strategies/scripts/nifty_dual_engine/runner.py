@@ -77,6 +77,14 @@ except ImportError:
     from overnight_inventory import OvernightInventoryEngine
     from session_lifecycle import SessionLifecycleEngine
 
+# Ensure Windows stdout/stderr safely handles unicode characters
+if hasattr(sys.stdout, "reconfigure"):
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+
 # Configure structured logging
 logger = logging.getLogger("NiftyDualEngineRunner")
 logger.propagate = False
@@ -361,8 +369,8 @@ class NiftyDualEngineRunner:
         # GEX / DEX Telemetry Diagnostic Log
         logger.info(
             f"[GEX/DEX TELEMETRY {timestamp.strftime('%H:%M')}] "
-            f"Writer DEX=₹{gex_dex_prof.net_writer_dex_cr:+,.0f} Cr (Z={gex_dex_prof.dex_zscore:+.1f}) | "
-            f"Net GEX=₹{gex_dex_prof.net_gex_cr:+,.0f} Cr (Z={gex_dex_prof.gex_zscore:+.1f}) | "
+            f"Writer DEX=Rs. {gex_dex_prof.net_writer_dex_cr:+,.0f} Cr (Z={gex_dex_prof.dex_zscore:+.1f}) | "
+            f"Net GEX=Rs. {gex_dex_prof.net_gex_cr:+,.0f} Cr (Z={gex_dex_prof.gex_zscore:+.1f}) | "
             f"Flip={gex_dex_prof.zero_gamma_flip:.1f} | CGM={gex_dex_prof.center_of_gamma_mass:.0f} | "
             f"Walls=[Put: {gex_dex_prof.put_wall_strike:.0f} / Call: {gex_dex_prof.call_wall_strike:.0f}] | "
             f"Prob=[Bull: {gex_dex_prof.p_bullish_conviction:.1%} / Bear: {gex_dex_prof.p_bearish_conviction:.1%}] | "
@@ -597,13 +605,13 @@ class NiftyDualEngineRunner:
             logger.info("=" * 70)
             logger.info(
                 f"[GATE AUDIT: 7/7 GATES QUALIFIED] Strike {target_strike:.0f} {option_type} ({zone_type})\n"
-                f"  [✓] Gate 1 (Futures Compass)    : PASS ({curr_fut_regime})\n"
-                f"  [✓] Gate 2 (Consolidation Fuel) : PASS (Range={fuel_check.get('box_range', 0.0):.1f} pts, {fuel_check.get('box_bars', 0)} bars)\n"
-                f"  [✓] Gate 3 (Cluster Dominance)  : PASS (Cluster PCR={cluster_metrics.get('cluster_pcr', 1.0):.2f})\n"
-                f"  [✓] Gate 3.1 (Session Thesis)   : PASS (Directive={directive_str})\n"
-                f"  [✓] Gate 3.2 (Zero-Gamma Flip)  : PASS (Spot {spot_1m_close:.1f} vs Flip {flip_val:.1f})\n"
-                f"  [✓] Gate 3.3 (Adaptive Convict) : PASS (P={p_val:.1%})\n"
-                f"  [✓] Gate 3.4 (Capital Ledger)   : PASS (Verdict={verdict_str})"
+                f"  [PASS] Gate 1 (Futures Compass)    : PASS ({curr_fut_regime})\n"
+                f"  [PASS] Gate 2 (Consolidation Fuel) : PASS (Range={fuel_check.get('box_range', 0.0):.1f} pts, {fuel_check.get('box_bars', 0)} bars)\n"
+                f"  [PASS] Gate 3 (Cluster Dominance)  : PASS (Cluster PCR={cluster_metrics.get('cluster_pcr', 1.0):.2f})\n"
+                f"  [PASS] Gate 3.1 (Session Thesis)   : PASS (Directive={directive_str})\n"
+                f"  [PASS] Gate 3.2 (Zero-Gamma Flip)  : PASS (Spot {spot_1m_close:.1f} vs Flip {flip_val:.1f})\n"
+                f"  [PASS] Gate 3.3 (Adaptive Convict) : PASS (P={p_val:.1%})\n"
+                f"  [PASS] Gate 3.4 (Capital Ledger)   : PASS (Verdict={verdict_str})"
             )
             logger.info("=" * 70)
 
