@@ -14,6 +14,46 @@ from typing import Optional, Dict, Any, List
 
 
 @dataclass
+class Futures10PtZone:
+    """
+    Represents an institutional 10-point price zone order flow footprint in continuous Futures.
+    Tracks volume delta, trade count, bid-ask aggression, depth imbalance, and time stamp.
+    """
+    zone_price: float              # Base price of the 10-point zone (e.g. 25050.0 for [25050, 25060))
+    trade_count: int = 0           # Total executions / ticks in this zone
+    total_volume: float = 0.0      # Total contracts traded
+    bid_volume: float = 0.0        # Seller aggression (executed at Bid)
+    ask_volume: float = 0.0        # Buyer aggression (executed at Ask)
+    delta_volume: float = 0.0      # ask_volume - bid_volume (Order Flow Delta)
+    cvd: float = 0.0               # Cumulative volume delta in this zone
+    bid_depth: float = 0.0         # Latest/average limit buy depth
+    ask_depth: float = 0.0         # Latest/average limit sell depth
+    depth_imbalance: float = 0.0   # (bid_depth - ask_depth) / (bid_depth + ask_depth + eps) in [-1.0, +1.0]
+    delta_ratio: float = 0.0       # delta_volume / (total_volume + eps) in [-1.0, +1.0]
+    vwap: float = 0.0              # Volume-Weighted Average Price
+    last_timestamp: Optional[datetime] = None
+    is_poc: bool = False           # Point of Control (Highest Volume Node)
+    absorption_type: str = "NONE"  # "NONE", "BUYER_ABSORPTION", "SELLER_ABSORPTION"
+
+
+@dataclass
+class FuturesOrderFlowProfile:
+    """
+    Aggregated multi-zone order flow footprint and continuous ML institutional flow vector.
+    """
+    timestamp: datetime
+    active_zone_price: float
+    poc_zone_price: float
+    total_zones_active: int
+    net_cvd_contracts: float
+    aggregate_flow_index: float    # [-1.0, +1.0]
+    depth_imbalance_ratio: float   # [-1.0, +1.0]
+    regime: str                    # "LONG_BUILDUP", "SHORT_BUILDUP", "SHORT_COVERING", "LONG_UNWINDING", "NEUTRAL"
+    absorption_flag: str           # "NONE", "PASSIVE_BUYER_ABSORPTION", "EXHAUSTION_DISTRIBUTION"
+    confidence_score: float = 0.50 # [0.0, 1.0] continuous probability
+
+
+@dataclass
 class PriceOISnapshot:
     """Represents a 3-minute synchronous market snapshot combining Spot, Futures, and Options."""
     timestamp: datetime

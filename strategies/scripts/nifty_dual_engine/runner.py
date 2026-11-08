@@ -309,9 +309,19 @@ class NiftyDualEngineRunner:
                 )
             logger.info("=" * 70)
 
-        # 3. Component 1: Futures Price-OI State (Phase 3)
+        # 3. Component 1: Futures Price-OI State & 10-Point Order Flow Footprint (Phase 3)
         fut_q = self.data_feed.get_futures_quote()
-        fut_state = self.futures_engine.update(timestamp, fut_q["ltp"], fut_q["oi"])
+        fut_state = self.futures_engine.update(
+            timestamp=timestamp,
+            fut_price=fut_q["ltp"],
+            fut_oi=fut_q["oi"],
+            volume=fut_q.get("volume", 0.0),
+            bid=fut_q.get("bid", 0.0),
+            ask=fut_q.get("ask", 0.0),
+            bid_qty=fut_q.get("bid_qty", 0.0),
+            ask_qty=fut_q.get("ask_qty", 0.0),
+            depth=fut_q.get("depth")
+        )
 
         # 4. Component 2: Consolidation Fuel Engine (Phase 4)
         fuel_box = self.fuel_engine.update(
@@ -356,7 +366,15 @@ class NiftyDualEngineRunner:
 
         box_info = f"Range={fuel_box.range_pts:.1f} pts ({fuel_box.num_bars} bars, {'LOADED' if fuel_box.is_fuel_sufficient else 'BUILDING'})" if fuel_box else "N/A"
         fut_price_val = fut_state.get("fut_price", fut_state.get("current_price", 0.0))
-        fut_info = f"{fut_state['regime']} (Price={fut_price_val:.1f}, dOI={fut_state.get('delta_oi', 0.0):+,.0f})"
+        poc_val = fut_state.get("poc_zone", fut_price_val)
+        delta_ratio = fut_state.get("zone_delta_ratio", 0.0)
+        imbalance = fut_state.get("depth_imbalance", 0.0)
+        abs_flag = fut_state.get("absorption_flag", "NONE")
+        abs_str = f" | TrapAlert={abs_flag}" if abs_flag != "NONE" else ""
+        fut_info = (
+            f"{fut_state['regime']} (Price={fut_price_val:.1f}, dOI={fut_state.get('delta_oi', 0.0):+,.0f}, "
+            f"POC={poc_val:.0f}, FlowDelta={delta_ratio:+.1%}, DepthImb={imbalance:+.1%}{abs_str})"
+        )
         pcr_info = f"Cluster={cluster_metrics.get('cluster_pcr', 1.0):.2f} | ATM={cluster_metrics.get('atm_pcr', 1.0):.2f}"
 
         logger.info(
@@ -519,14 +537,15 @@ class NiftyDualEngineRunner:
                     f"Theta-Decayed Fair High={retest_eval.theta_adj_option_high:.2f} (Past={retest_eval.past_option_high:.2f})"
                 )
 
-            # Gate 1: Macro Compass (Futures Price-OI State)
-            if zone_type == "SUPPORT" and not self.futures_engine.is_support_qualified(curr_fut_regime):
+            # Gate 1: Macro Compass (Futures Price-OI State & 10-Point Order Flow Alignment)
+            abs_flag = self.futures_engine.futures_history[-1].get("absorption_flag", "NONE") if self.futures_engine.futures_history else "NONE"
+            if zone_type == "SUPPORT" and not self.futures_engine.is_support_qualified(curr_fut_regime, abs_flag):
                 logger.warning(
                     f"[GATE 1 VETO: FUTURES STATE] Call setup rejected because Futures is in {curr_fut_regime} "
                     f"(Collapsing Floor! Requires LONG_BUILDUP, SHORT_COVERING, or NEUTRAL)."
                 )
                 continue
-            if zone_type == "RESISTANCE" and not self.futures_engine.is_resistance_qualified(curr_fut_regime):
+            if zone_type == "RESISTANCE" and not self.futures_engine.is_resistance_qualified(curr_fut_regime, abs_flag):
                 logger.warning(
                     f"[GATE 1 VETO: FUTURES STATE] Put setup rejected because Futures is in {curr_fut_regime} "
                     f"(Requires SHORT_BUILDUP, LONG_UNWINDING, or NEUTRAL)."

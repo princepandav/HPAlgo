@@ -258,13 +258,30 @@ class DualEngineDataFeed:
                         "delta_p": delta_p,
                         "delta_oi": delta_oi,
                         "volume": float(data.get("volume", 0.0)),
+                        "bid": float(data.get("bid", 0.0)),
+                        "ask": float(data.get("ask", 0.0)),
+                        "bid_qty": float(data.get("bid_qty", data.get("total_buy_qty", 0.0))),
+                        "ask_qty": float(data.get("ask_qty", data.get("total_sell_qty", 0.0))),
+                        "depth": data.get("depth", {}),
                         "timestamp": datetime.now()
                     }
             except Exception as e:
                 logger.warning(f"Error fetching futures quote: {e}")
 
         # Fallback simulation values
-        return {"ltp": 24545.0, "oi": 15000000.0, "delta_p": 12.0, "delta_oi": 25000.0, "volume": 5000.0, "timestamp": datetime.now()}
+        return {
+            "ltp": 24545.0,
+            "oi": 15000000.0,
+            "delta_p": 12.0,
+            "delta_oi": 25000.0,
+            "volume": 5000.0,
+            "bid": 24544.5,
+            "ask": 24545.5,
+            "bid_qty": 3500.0,
+            "ask_qty": 2800.0,
+            "depth": {},
+            "timestamp": datetime.now()
+        }
 
     # --------------------------------------------------------------------------
     # 4. Stream 3: Multi-Strike Option Chain with Greeks

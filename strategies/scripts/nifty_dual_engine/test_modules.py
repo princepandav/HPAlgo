@@ -183,11 +183,11 @@ def run_all_tests():
     act1 = risk.evaluate_active_trade(pos, datetime(2026, 11, 3, 11, 5), 108.0, 108.0, 99.0)
     assert act1["action"] == "HOLD"
 
-    # Trade rises to +2.0R (116.0) -> BE Shield activates (SL -> 101.5)
+    # Trade rises to +2.0R (116.0) -> BE Shield activates (SL -> 101.20 via 1.2% dynamic cushion)
     act2 = risk.evaluate_active_trade(pos, datetime(2026, 11, 3, 11, 10), 116.0, 116.5, 106.0)
     assert act2["action"] == "MODIFY_SL"
     assert pos.is_be_shield_active is True
-    assert pos.current_sl == 101.5, f"Expected 101.5, got {pos.current_sl}"
+    assert pos.current_sl == 101.2, f"Expected 101.2, got {pos.current_sl}"
     print(f"[PASS] BE Shield Trigger at +2.0R verified: SL raised to {pos.current_sl:.2f}.")
 
     # Trade touches 3R Target (124.0) -> Clean 100% Exit
