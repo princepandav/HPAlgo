@@ -177,3 +177,11 @@ class EngineConfig:
     # Strike Selection Filter
     max_atm_premium_threshold: float = 120.0    # When ATM LTP > 120, selects OTM-1 (Delta ~0.38)
 
+    # --------------------------------------------------------------------------
+    # Module 12: Dynamic 30-Minute Institutional Thesis Evolution Engine
+    # --------------------------------------------------------------------------
+    enable_dynamic_thesis_evolution: bool = True # Periodic 30m re-evaluation of directive
+    thesis_reeval_interval_mins: int = 30        # Evaluate every 30 minutes
+    thesis_transition_threshold: float = 0.25    # Multi-factor score threshold to shift directive
+    thesis_pcr_shift_threshold: float = 0.25     # Min shift in cluster PCR to trigger regime reassessment
+

@@ -144,8 +144,8 @@ class NiftyDualEngineRunner:
         self.sweep_engine.gex_dex_engine = self.gex_dex_engine
         self.latest_gex_dex: Optional[MarketExposureProfile] = None
 
-        # Multi-Phase Session Lifecycle Engine (09:15 Scan -> 09:30 Thesis Lock -> Confirmation)
-        self.session_lifecycle = SessionLifecycleEngine(strike_step=self.config.strike_step)
+        # Multi-Phase Session Lifecycle Engine (09:15 Scan -> 09:30 Thesis Lock -> Dynamic 30m Evolution)
+        self.session_lifecycle = SessionLifecycleEngine(strike_step=self.config.strike_step, config=self.config)
 
         # Intraday State Containers
         self.day_state = DayState(date=datetime.now().strftime("%Y-%m-%d"))
@@ -336,10 +336,11 @@ class NiftyDualEngineRunner:
         gex_dex_prof = self.gex_dex_engine.evaluate(timestamp, spot_close, chain)
         self.latest_gex_dex = gex_dex_prof
 
-        # 7. Component 5: Multi-Phase Session Lifecycle State Machine (09:15 Scan -> 09:30 Thesis Lock)
+        # 7. Component 5: Multi-Phase Session Lifecycle State Machine (09:15 Scan -> 09:30 Thesis Lock -> Dynamic 30m Evolution)
         was_locked_before = self.session_lifecycle.is_thesis_locked
         lifecycle_phase, thesis = self.session_lifecycle.update_lifecycle_state(
-            timestamp, spot_close, chain, gex_dex_prof, self.weekly_expiry or ""
+            timestamp, spot_close, chain, gex_dex_prof, self.weekly_expiry or "",
+            futures_engine=self.futures_engine, cluster_metrics=cluster_metrics
         )
         if not was_locked_before and self.session_lifecycle.is_thesis_locked and thesis:
             logger.info("=" * 70)

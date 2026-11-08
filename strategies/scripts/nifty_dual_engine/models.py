@@ -316,7 +316,7 @@ class OvernightInventoryProfile:
 
 @dataclass
 class SessionThesis:
-    """Institutional thesis locked at 09:30 AM based on 09:15-09:30 positioning."""
+    """Institutional thesis locked at 09:30 AM based on 09:15-09:30 positioning and evolved every 30m."""
     timestamp: datetime
     regime: str                   # "TRENDING_BULLISH", "TRENDING_BEARISH", "PINNED_RANGE"
     dominant_party: str           # "PUT_WRITERS", "CALL_WRITERS", "STRADDLE_SELLERS"
@@ -331,4 +331,7 @@ class SessionThesis:
     morning_commitment: str       # e.g., "CALLS_UNWINDING / PUTS_RAMPING"
     strategy_directive: str       # "ONLY_BUY_CALLS", "ONLY_BUY_PUTS", "RANGE_BOUND_FADE"
     is_locked: bool = False
+    evolution_count: int = 0
+    last_updated_time: Optional[datetime] = None
+    update_reason: str = ""
 
