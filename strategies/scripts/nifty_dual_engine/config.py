@@ -175,7 +175,7 @@ class EngineConfig:
     tuesday_cutoff_time: dt_time = field(default_factory=lambda: dt_time(13, 0))
 
     # Strike Selection Filter
-    max_atm_premium_threshold: float = 120.0    # When ATM LTP > 120, selects OTM-1 (Delta ~0.38)
+    max_atm_premium_threshold: float = 150.0    # When ATM LTP > 150, selects OTM-1 (Delta ~0.38)
 
     # --------------------------------------------------------------------------
     # Module 12: Dynamic 30-Minute Institutional Thesis Evolution Engine
@@ -184,4 +184,13 @@ class EngineConfig:
     thesis_reeval_interval_mins: int = 30        # Evaluate every 30 minutes
     thesis_transition_threshold: float = 0.25    # Multi-factor score threshold to shift directive
     thesis_pcr_shift_threshold: float = 0.25     # Min shift in cluster PCR to trigger regime reassessment
+
+    # --------------------------------------------------------------------------
+    # Module 13: Option Market Depth (L2 Order Book) Microstructure Engine
+    # --------------------------------------------------------------------------
+    enable_option_depth_gate: bool = True        # Validate L2 market depth before order entry
+    max_allowed_spread_pts: float = 0.80         # Maximum bid-ask spread allowed (e.g. 0.80 pts)
+    min_option_depth_imbalance: float = 0.12     # Min depth imbalance (+12% for CE buy, -12% for PE buy)
+    min_top2_ask_liquidity_ratio: float = 1.2    # Top 2 ask levels must have >= 1.2x order lot quantity
+    max_tolerated_slippage_pts: float = 0.60     # Maximum estimated slippage allowed
 

@@ -335,3 +335,31 @@ class SessionThesis:
     last_updated_time: Optional[datetime] = None
     update_reason: str = ""
 
+
+@dataclass
+class OptionDepthProfile:
+    """
+    Real-time L2 order book and microstructure metrics for an active option contract.
+    Enables sub-second live depth confirmation, spread sanity, and slippage guard.
+    """
+    symbol: str
+    timestamp: datetime
+    ltp: float
+    bid_1: float
+    ask_1: float
+    spread: float                       # ask_1 - bid_1 (pts)
+    spread_pct: float                   # spread / ltp * 100
+    total_bid_qty: float                # aggregate buy depth
+    total_ask_qty: float                # aggregate sell depth
+    depth_imbalance: float              # (total_bid_qty - total_ask_qty) / (total_bid_qty + total_ask_qty + eps) in [-1.0, +1.0]
+    top2_bid_qty: float                 # cumulative contracts at Bid 1 + Bid 2
+    top2_ask_qty: float                 # cumulative contracts at Ask 1 + Ask 2
+    vwap_bid: float                     # Volume-weighted average bid price
+    vwap_ask: float                     # Volume-weighted average ask price
+    is_spread_tight: bool = True        # spread <= max_allowed_spread_pts
+    is_buyer_absorbing: bool = False    # depth_imbalance >= min_option_depth_imbalance (e.g. +0.12)
+    is_seller_exhausted: bool = False   # depth_imbalance <= -min_option_depth_imbalance (e.g. -0.12)
+    is_liquid_for_fill: bool = True     # spread tight and top-2 ask liquidity >= order contracts
+    estimated_slippage_pts: float = 0.0 # Expected impact cost
+    verdict: str = "CONFIRMED"          # "INSTITUTIONAL_ABSORPTION_CONFIRMED", "WIDE_SPREAD_RISK", "INSUFFICIENT_LIQUIDITY"
+

@@ -81,6 +81,11 @@ class DualEngineDataFeed:
         self.prev_fut_price: float = 0.0
         self.prev_fut_oi: float = 0.0
 
+        # High-Speed Spot and Option Depth Caching (Prevents stale fallback contamination)
+        self.last_valid_spot: float = 0.0
+        self.last_valid_spot_quote: Optional[Dict[str, Any]] = None
+        self.option_depth_cache: Dict[str, Dict[str, Any]] = {}
+
     # --------------------------------------------------------------------------
     # 1. Active Expiry Discovery
     # --------------------------------------------------------------------------
@@ -184,36 +189,159 @@ class DualEngineDataFeed:
         return pd.DataFrame(columns=["timestamp", "open", "high", "low", "close", "volume"])
 
     def get_spot_quote(self) -> Dict[str, Any]:
-        """Fetches the real-time LTP and day metrics for Spot NIFTY."""
+        """
+        Fetches the real-time LTP and day metrics for Spot NIFTY.
+        Caches last valid spot to prevent false dummy drops (e.g. 24500 artifact).
+        """
         if self.client:
             try:
                 res = self.client.quotes(symbol=self.config.symbol, exchange="NSE_INDEX")
                 if isinstance(res, dict) and res.get("status") == "success":
                     data = res.get("data", res)
-                    return {
-                        "ltp": float(data.get("ltp", 0.0)),
-                        "open": float(data.get("open", 0.0)),
-                        "high": float(data.get("high", 0.0)),
-                        "low": float(data.get("low", 0.0)),
-                        "close": float(data.get("close", 0.0)),
-                        "volume": float(data.get("volume", 0.0)),
-                        "timestamp": datetime.now()
-                    }
+                    ltp = float(data.get("ltp", 0.0))
+                    if ltp > 0.0:
+                        quote = {
+                            "ltp": ltp,
+                            "open": float(data.get("open", ltp)),
+                            "high": float(data.get("high", ltp)),
+                            "low": float(data.get("low", ltp)),
+                            "close": float(data.get("close", ltp)),
+                            "volume": float(data.get("volume", 0.0)),
+                            "timestamp": datetime.now()
+                        }
+                        self.last_valid_spot = ltp
+                        self.last_valid_spot_quote = quote
+                        return quote
                 elif isinstance(res, pd.DataFrame) and not res.empty:
                     row = res.iloc[0]
-                    return {
-                        "ltp": float(row.get("ltp", 0.0)),
-                        "open": float(row.get("open", 0.0)),
-                        "high": float(row.get("high", 0.0)),
-                        "low": float(row.get("low", 0.0)),
-                        "close": float(row.get("close", 0.0)),
-                        "volume": float(row.get("volume", 0.0)),
-                        "timestamp": datetime.now()
-                    }
+                    ltp = float(row.get("ltp", 0.0))
+                    if ltp > 0.0:
+                        quote = {
+                            "ltp": ltp,
+                            "open": float(row.get("open", ltp)),
+                            "high": float(row.get("high", ltp)),
+                            "low": float(row.get("low", ltp)),
+                            "close": float(row.get("close", ltp)),
+                            "volume": float(row.get("volume", 0.0)),
+                            "timestamp": datetime.now()
+                        }
+                        self.last_valid_spot = ltp
+                        self.last_valid_spot_quote = quote
+                        return quote
             except Exception as e:
                 logger.warning(f"Error fetching spot quote from API: {e}")
 
-        return {"ltp": 24500.0, "open": 24480.0, "high": 24520.0, "low": 24470.0, "close": 24500.0, "volume": 0.0, "timestamp": datetime.now()}
+            # If client is connected but dropped a single packet/tick, return last known valid quote
+            if self.last_valid_spot_quote:
+                stale_quote = dict(self.last_valid_spot_quote)
+                stale_quote["timestamp"] = datetime.now()
+                return stale_quote
+
+        # Offline / simulation fallback
+        default_spot = self.last_valid_spot if self.last_valid_spot > 0 else 24500.0
+        return {
+            "ltp": default_spot,
+            "open": default_spot - 20.0,
+            "high": default_spot + 20.0,
+            "low": default_spot - 30.0,
+            "close": default_spot,
+            "volume": 0.0,
+            "timestamp": datetime.now()
+        }
+
+    # --------------------------------------------------------------------------
+    # 2b. Stream 1b: Live Option Contract Quote & 5-Level Market Depth (L2)
+    # --------------------------------------------------------------------------
+    def get_option_depth_quote(self, symbol: str) -> Dict[str, Any]:
+        """
+        Fetches high-speed real-time quote and 5-level market depth (L2 order book)
+        for a specific target option contract on NFO.
+        Returns:
+          ltp, bid, ask, bid_qty, ask_qty, volume, oi, depth (buy/sell level lists)
+        """
+        clean_sym = str(symbol).upper().strip()
+        if self.client and clean_sym:
+            try:
+                res = self.client.quotes(symbol=clean_sym, exchange="NFO")
+                if isinstance(res, dict) and res.get("status") == "success":
+                    data = res.get("data", res)
+                    ltp = float(data.get("ltp", 0.0))
+                    bid = float(data.get("bid", 0.0))
+                    ask = float(data.get("ask", 0.0))
+                    bid_qty = float(data.get("bid_qty", data.get("total_buy_qty", 0.0)))
+                    ask_qty = float(data.get("ask_qty", data.get("total_sell_qty", 0.0)))
+                    depth_raw = data.get("depth", {})
+                    
+                    buy_levels = depth_raw.get("buy", depth_raw.get("bids", []))
+                    sell_levels = depth_raw.get("sell", depth_raw.get("asks", []))
+                    
+                    # Synthesize top level if depth list is empty but top bid/ask present
+                    if not buy_levels and bid > 0:
+                        buy_levels = [{"price": bid, "quantity": int(bid_qty) if bid_qty > 0 else 500, "orders": 1}]
+                    if not sell_levels and ask > 0:
+                        sell_levels = [{"price": ask, "quantity": int(ask_qty) if ask_qty > 0 else 500, "orders": 1}]
+
+                    depth = {
+                        "buy": buy_levels,
+                        "sell": sell_levels
+                    }
+
+                    calc_ltp = ltp if ltp > 0 else (bid + ask) / 2.0 if (bid > 0 and ask > 0) else 0.0
+                    quote = {
+                        "symbol": clean_sym,
+                        "ltp": calc_ltp,
+                        "bid": bid if bid > 0 else calc_ltp - 0.20,
+                        "ask": ask if ask > 0 else calc_ltp + 0.20,
+                        "bid_qty": bid_qty,
+                        "ask_qty": ask_qty,
+                        "volume": float(data.get("volume", 0.0)),
+                        "oi": float(data.get("oi", 0.0)),
+                        "high": float(data.get("high", calc_ltp)),
+                        "low": float(data.get("low", calc_ltp)),
+                        "close": float(data.get("close", calc_ltp)),
+                        "depth": depth,
+                        "timestamp": datetime.now()
+                    }
+                    if quote["ltp"] > 0:
+                        self.option_depth_cache[clean_sym] = quote
+                    return quote
+            except Exception as e:
+                logger.warning(f"Error fetching live option depth for {clean_sym}: {e}")
+
+            # Return cached depth if network glitch
+            if clean_sym in self.option_depth_cache:
+                cached = dict(self.option_depth_cache[clean_sym])
+                cached["timestamp"] = datetime.now()
+                return cached
+
+        # Simulation / Offline Fallback Depth
+        sim_ltp = 100.0
+        return {
+            "symbol": clean_sym,
+            "ltp": sim_ltp,
+            "bid": sim_ltp - 0.15,
+            "ask": sim_ltp + 0.15,
+            "bid_qty": 3500.0,
+            "ask_qty": 2800.0,
+            "volume": 25000.0,
+            "oi": 500000.0,
+            "high": sim_ltp + 15.0,
+            "low": sim_ltp - 10.0,
+            "close": sim_ltp,
+            "depth": {
+                "buy": [
+                    {"price": sim_ltp - 0.15, "quantity": 1200, "orders": 8},
+                    {"price": sim_ltp - 0.20, "quantity": 1500, "orders": 12},
+                    {"price": sim_ltp - 0.25, "quantity": 800, "orders": 5}
+                ],
+                "sell": [
+                    {"price": sim_ltp + 0.15, "quantity": 1000, "orders": 7},
+                    {"price": sim_ltp + 0.20, "quantity": 1100, "orders": 9},
+                    {"price": sim_ltp + 0.25, "quantity": 700, "orders": 4}
+                ]
+            },
+            "timestamp": datetime.now()
+        }
 
     # --------------------------------------------------------------------------
     # 3. Stream 2: Continuous Futures Price & Open Interest (OI)
