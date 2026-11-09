@@ -202,3 +202,4 @@ class OptionDepthMicrostructureEngine:
                 return False, f"DEPTH_VETO_BOOK_PRESSURE: Put option book shows anomalous passive bid skew ({profile.depth_imbalance:+.1%})."
 
         return True, f"DEPTH_CONFIRMED: Spread={profile.spread:.2f} pts, Imbalance={profile.depth_imbalance:+.1%}, Top2Ask={profile.top2_ask_qty:.0f} qty (Verdict: {profile.verdict})."
+

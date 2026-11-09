@@ -43,7 +43,8 @@ try:
         DayState,
         TradeSignal,
         OvernightInventoryProfile,
-        SessionThesis
+        SessionThesis,
+        OptionDepthProfile
     )
     from .futures_engine import FuturesPriceOIEngine
     from .fuel_engine import ConsolidationFuelEngine
@@ -54,6 +55,7 @@ try:
     from .gex_dex_engine import GEXDEXExposureEngine, MarketExposureProfile
     from .overnight_inventory import OvernightInventoryEngine
     from .session_lifecycle import SessionLifecycleEngine
+    from .option_depth_engine import OptionDepthMicrostructureEngine
 except ImportError:
     from config import EngineConfig
     from models import (
@@ -65,7 +67,8 @@ except ImportError:
         DayState,
         TradeSignal,
         OvernightInventoryProfile,
-        SessionThesis
+        SessionThesis,
+        OptionDepthProfile
     )
     from futures_engine import FuturesPriceOIEngine
     from fuel_engine import ConsolidationFuelEngine
@@ -76,6 +79,7 @@ except ImportError:
     from gex_dex_engine import GEXDEXExposureEngine, MarketExposureProfile
     from overnight_inventory import OvernightInventoryEngine
     from session_lifecycle import SessionLifecycleEngine
+    from option_depth_engine import OptionDepthMicrostructureEngine
 
 # Ensure Windows stdout/stderr safely handles unicode characters
 if hasattr(sys.stdout, "reconfigure"):
@@ -147,6 +151,11 @@ class NiftyDualEngineRunner:
         # Multi-Phase Session Lifecycle Engine (09:15 Scan -> 09:30 Thesis Lock -> Dynamic 30m Evolution)
         self.session_lifecycle = SessionLifecycleEngine(strike_step=self.config.strike_step, config=self.config)
 
+        # Module 13: Option Market Depth (L2 Order Book) Microstructure Engine
+        self.option_depth_engine = OptionDepthMicrostructureEngine(self.config)
+        self.latest_cluster_metrics: Dict[str, Any] = {"cluster_pcr": 1.0, "atm_pcr": 1.0}
+        self.zone_entry_cooldowns: Dict[str, datetime] = {}
+
         # Intraday State Containers
         self.day_state = DayState(date=datetime.now().strftime("%Y-%m-%d"))
         self.active_position: Optional[TradePosition] = None
@@ -181,6 +190,8 @@ class NiftyDualEngineRunner:
         self.gex_dex_engine.reset_session()
         self.session_lifecycle.reset_session(now.strftime("%Y-%m-%d"))
         self.latest_gex_dex = None
+        self.latest_cluster_metrics = {"cluster_pcr": 1.0, "atm_pcr": 1.0}
+        self.zone_entry_cooldowns.clear()
 
         # Reset Day State
         self.day_state = DayState(date=now.strftime("%Y-%m-%d"))
@@ -331,6 +342,7 @@ class NiftyDualEngineRunner:
 
         # 5. Component 3: 5-Strike Cluster PCR Dominance (Phase 5)
         cluster_metrics = self.cluster_engine.calculate_cluster_metrics(spot_close, chain)
+        self.latest_cluster_metrics = cluster_metrics
 
         # 6. Component 4: Quantitative GEX & DEX Exposure Matrix (Adaptive ML Greeks)
         gex_dex_prof = self.gex_dex_engine.evaluate(timestamp, spot_close, chain)
@@ -408,7 +420,321 @@ class NiftyDualEngineRunner:
         }
 
     # --------------------------------------------------------------------------
-    # Phase 6: 1-Minute Retest Sweep & Dynamic Discount Execution
+    # Phase 6A: Direct Institutional Zone Execution (DIZE) & L2 Microstructure Gate
+    # --------------------------------------------------------------------------
+    def evaluate_direct_institutional_zone(
+        self,
+        timestamp: datetime,
+        spot_price: float,
+        spot_volume: float = 0.0
+    ) -> Optional[TradeSignal]:
+        """
+        Direct Institutional Zone Execution (DIZE):
+        Replaces the lagging 1-minute sweep/retest candle wait and fragile consolidation
+        fuel box veto with instant execution when Spot enters an Institutional Fortress Zone
+        (+/- 10.0 pts) and the target option's live 5-level market depth confirms institutional
+        absorption, tight bid-ask spread (<= 0.80 pts), and sufficient book liquidity.
+        """
+        # 1. Session & Portfolio Permissions Gate
+        allowed, reason = self.risk_engine.is_session_trade_allowed(
+            timestamp, self.day_state, spot_volume=spot_volume
+        )
+        if not allowed:
+            if timestamp.second == 0 and timestamp.minute % 5 == 0:
+                logger.info(f"[SESSION FILTER] New entries paused: {reason}")
+            return None
+
+        # Cannot enter if already managing an active position
+        if self.active_position and self.active_position.active:
+            return None
+
+        zone_buffer = getattr(self.config, "zone_buffer_pts", 10.0)
+
+        # 2. Discover Candidate Institutional Fortress Zones
+        candidate_zones: List[Dict[str, Any]] = []
+
+        # 2A. Active 3M Swing Anchors
+        for anchor in self.sweep_engine.anchors.values():
+            if not anchor.active:
+                continue
+            dist = spot_price - anchor.s_past
+            if abs(dist) <= zone_buffer:
+                candidate_zones.append({
+                    "source": "3M_ANCHOR",
+                    "zone_type": anchor.zone_type,  # "SUPPORT" or "RESISTANCE"
+                    "level": anchor.s_past,
+                    "dist": dist,
+                    "anchor": anchor,
+                    "key": f"ANCHOR_{anchor.zone_type}_{int(anchor.strike)}"
+                })
+
+        # 2B. Session Thesis Fortress Boundaries (Support & Resistance)
+        if self.session_lifecycle.is_thesis_locked and self.session_lifecycle.thesis:
+            thesis = self.session_lifecycle.thesis
+            # Support Fortress
+            supp_dist = spot_price - thesis.fortress_support_strike
+            if abs(supp_dist) <= zone_buffer:
+                supp_key = f"THESIS_SUPPORT_{int(thesis.fortress_support_strike)}"
+                last_t = self.zone_entry_cooldowns.get(supp_key)
+                if last_t is None or (timestamp - last_t).total_seconds() >= 300:
+                    candidate_zones.append({
+                        "source": "SESSION_THESIS",
+                        "zone_type": "SUPPORT",
+                        "level": thesis.fortress_support_strike,
+                        "dist": supp_dist,
+                        "anchor": None,
+                        "key": supp_key
+                    })
+            # Resistance Fortress
+            res_dist = spot_price - thesis.fortress_resistance_strike
+            if abs(res_dist) <= zone_buffer:
+                res_key = f"THESIS_RESISTANCE_{int(thesis.fortress_resistance_strike)}"
+                last_t = self.zone_entry_cooldowns.get(res_key)
+                if last_t is None or (timestamp - last_t).total_seconds() >= 300:
+                    candidate_zones.append({
+                        "source": "SESSION_THESIS",
+                        "zone_type": "RESISTANCE",
+                        "level": thesis.fortress_resistance_strike,
+                        "dist": res_dist,
+                        "anchor": None,
+                        "key": res_key
+                    })
+
+        if not candidate_zones:
+            return None
+
+        # Sort candidate zones so the closest level to current spot is evaluated first
+        candidate_zones.sort(key=lambda c: abs(c["dist"]))
+
+        # Check recent futures regime and absorption telemetry
+        recent_regimes = self.futures_engine.get_recent_regimes(1)
+        curr_fut_regime = recent_regimes[0] if recent_regimes else "NEUTRAL"
+        abs_flag = self.futures_engine.futures_history[-1].get("absorption_flag", "NONE") if self.futures_engine.futures_history else "NONE"
+
+        fuel_box = self.fuel_engine.current_box
+        box_range = fuel_box.range_pts if fuel_box else 0.0
+        box_bars = fuel_box.num_bars if fuel_box else 0
+
+        for cand in candidate_zones:
+            zone_type = cand["zone_type"]  # "SUPPORT" or "RESISTANCE"
+            option_type = "CE" if zone_type == "SUPPORT" else "PE"
+            direction = "BUY_CALL" if option_type == "CE" else "BUY_PUT"
+            zone_level = cand["level"]
+            zone_key = cand["key"]
+            anchor = cand.get("anchor")
+
+            # Telemetry announcement: Spot entered fortress zone
+            logger.info("=" * 75)
+            logger.info(
+                f"[INSTITUTIONAL FORTRESS ZONE ENTRY {timestamp.strftime('%H:%M:%S')}]\n"
+                f"  - Fortress Zone : {zone_type} at {zone_level:.1f} (Source: {cand['source']})\n"
+                f"  - Spot Proximity: Spot={spot_price:.2f} | Distance={cand['dist']:+.1f} pts (Tolerance: +/-{zone_buffer:.1f} pts)\n"
+                f"  - Target Setup  : {direction} ({option_type} on NIFTY)\n"
+                f"  - Commencing Real-Time Macro & L2 Microstructure Verification..."
+            )
+            logger.info("=" * 75)
+
+            # ------------------------------------------------------------------
+            # Gate 1: Macro Compass (Futures Price-OI State)
+            # ------------------------------------------------------------------
+            if zone_type == "SUPPORT" and not self.futures_engine.is_support_qualified(curr_fut_regime, abs_flag):
+                logger.warning(
+                    f"[GATE 1 VETO: FUTURES STATE] {direction} rejected: Futures regime is {curr_fut_regime} "
+                    f"(Collapsing Floor! Requires LONG_BUILDUP, SHORT_COVERING, or NEUTRAL)."
+                )
+                continue
+            if zone_type == "RESISTANCE" and not self.futures_engine.is_resistance_qualified(curr_fut_regime, abs_flag):
+                logger.warning(
+                    f"[GATE 1 VETO: FUTURES STATE] {direction} rejected: Futures regime is {curr_fut_regime} "
+                    f"(Requires SHORT_BUILDUP, LONG_UNWINDING, or NEUTRAL)."
+                )
+                continue
+
+            # ------------------------------------------------------------------
+            # Gate 2: Consolidation Fuel Telemetry (Observability Only - No Veto)
+            # ------------------------------------------------------------------
+            logger.info(
+                f"[GATE 2 DIAGNOSTIC: FUEL TELEMETRY] Fuel State: Range={box_range:.1f} pts across {box_bars} bars "
+                f"| Institutional direct zone entry active (Fragile box veto eliminated)."
+            )
+
+            # ------------------------------------------------------------------
+            # Gate 3: 5-Strike Cluster PCR Dominance
+            # ------------------------------------------------------------------
+            opt_val = self.cluster_engine.validate_option_dominance(zone_type, self.latest_cluster_metrics)
+            if not opt_val["approved"]:
+                req_str = ">= 1.25 (Put writers dominate)" if zone_type == "SUPPORT" else "<= 0.80 (Call writers dominate)"
+                logger.warning(
+                    f"[GATE 3 VETO: CLUSTER DOMINANCE] Cluster PCR rejected for {zone_type}: {opt_val['reason']} "
+                    f"(Current Cluster PCR={self.latest_cluster_metrics.get('cluster_pcr', 1.0):.2f}, Threshold {req_str})."
+                )
+                continue
+
+            # ------------------------------------------------------------------
+            # Gate 3.1: Institutional Session Thesis Gatekeeper
+            # ------------------------------------------------------------------
+            thesis_allowed, thesis_reason = self.session_lifecycle.is_trade_allowed_by_thesis(f"BUY_{option_type}")
+            if not thesis_allowed:
+                logger.warning(f"[GATE 3.1 VETO: INSTITUTIONAL THESIS] {thesis_reason}")
+                continue
+
+            # ------------------------------------------------------------------
+            # Gate 3.2: GEX / DEX Adaptive Exposure Gatekeeper
+            # ------------------------------------------------------------------
+            p_conv = 0.50
+            if self.latest_gex_dex:
+                if option_type == "CE" and spot_price < self.latest_gex_dex.zero_gamma_flip:
+                    logger.warning(
+                        f"[GATE 3.2 VETO: GEX ZERO FLIP] Spot ({spot_price:.1f}) is below Zero Gamma Flip ({self.latest_gex_dex.zero_gamma_flip:.1f}). "
+                        f"Dealers net short gamma (Waterfall cascade risk). All Call entries vetoed."
+                    )
+                    continue
+
+                p_conv = self.latest_gex_dex.p_bullish_conviction if option_type == "CE" else self.latest_gex_dex.p_bearish_conviction
+                if p_conv < 0.35:
+                    logger.warning(
+                        f"[GATE 3.3 VETO: ADAPTIVE PROBABILITY] Insufficient institutional conviction for {option_type}: "
+                        f"P={p_conv:.1%} < 35.0% adaptive baseline. Trade blocked."
+                    )
+                    continue
+
+            # ------------------------------------------------------------------
+            # Gate 4: Strike Selection & Target Option L2 Order Book Microstructure
+            # ------------------------------------------------------------------
+            if not self.weekly_expiry:
+                self.weekly_expiry, self.monthly_expiry = self.data_feed.get_active_expiries()
+
+            atm_strike = round(spot_price / self.config.strike_step) * self.config.strike_step
+            clean_exp = str(self.weekly_expiry).replace("-", "").upper() if self.weekly_expiry else ""
+            atm_symbol = f"NIFTY{clean_exp}{int(atm_strike)}{option_type}"
+
+            # Fast single-contract L2 quote (< 30ms query)
+            atm_depth_q = self.data_feed.get_option_depth_quote(atm_symbol)
+            atm_ltp = float(atm_depth_q.get("ltp", 0.0))
+
+            target_strike = atm_strike
+            target_symbol = atm_symbol
+            target_depth_q = atm_depth_q
+
+            # Premium threshold: If ATM premium > 150 pts, pick OTM-1 (Delta ~0.38)
+            max_prem = getattr(self.config, "max_atm_premium_threshold", 150.0)
+            if atm_ltp > max_prem:
+                otm_strike = (atm_strike + self.config.strike_step) if option_type == "CE" else (atm_strike - self.config.strike_step)
+                otm_symbol = f"NIFTY{clean_exp}{int(otm_strike)}{option_type}"
+                otm_depth_q = self.data_feed.get_option_depth_quote(otm_symbol)
+                otm_ltp = float(otm_depth_q.get("ltp", 0.0))
+                if otm_ltp > 0.0:
+                    target_strike = otm_strike
+                    target_symbol = otm_symbol
+                    target_depth_q = otm_depth_q
+
+            target_ltp = float(target_depth_q.get("ltp", 0.0))
+            if target_ltp <= 0.0:
+                logger.warning(f"[GATE 4 VETO: ZERO QUOTE] Unable to fetch valid live quote for {target_symbol}.")
+                continue
+
+            lot_size = getattr(self.config, "lot_size", 65)
+            depth_profile = self.option_depth_engine.evaluate_depth(
+                target_depth_q,
+                required_contracts=lot_size,
+                option_type=option_type
+            )
+
+            is_depth_ok, depth_reason = self.option_depth_engine.is_order_execution_qualified(
+                depth_profile,
+                option_type=option_type,
+                required_contracts=lot_size
+            )
+
+            if not is_depth_ok:
+                logger.warning(
+                    f"[GATE 4 VETO: MICROSTRUCTURE ORDER BOOK] {target_symbol} order execution vetoed: {depth_reason}\n"
+                    f"  - Order Book State : LTP={depth_profile.ltp:.2f} | Bid={depth_profile.bid_1:.2f} | Ask={depth_profile.ask_1:.2f} | Spread={depth_profile.spread:.2f} pts ({depth_profile.spread_pct:.2f}%)\n"
+                    f"  - Depth Imbalance  : TotalBid={depth_profile.total_bid_qty:,.0f} | TotalAsk={depth_profile.total_ask_qty:,.0f} | Imbalance={depth_profile.depth_imbalance:+.1%}\n"
+                    f"  - Liquidity Guard  : Top2Ask={depth_profile.top2_ask_qty:,.0f} contracts | Slippage={depth_profile.estimated_slippage_pts:.2f} pts | Verdict={depth_profile.verdict}"
+                )
+                continue
+
+            # ------------------------------------------------------------------
+            # All Gates Passed: Risk Clamping & Pure 1:3 Target Sizing
+            # ------------------------------------------------------------------
+            dist_pts = max(5.0, abs(spot_price - zone_level))
+            opt_delta = 0.50
+            if self.latest_gex_dex and target_strike in self.latest_gex_dex.strikes:
+                m = self.latest_gex_dex.strikes[target_strike]
+                opt_delta = abs(m.ce_delta) if option_type == "CE" else abs(m.pe_delta)
+
+            opt_sl_raw = max(6.0, dist_pts * opt_delta + depth_profile.spread * 1.5)
+            clamped_sl = round(max(self.config.min_sl_floor_pts, min(self.config.max_option_sl_ceiling_pts, opt_sl_raw)), 2)
+            target_3r_pts = round(clamped_sl * 3.0, 2)
+            stop_loss_price = round(depth_profile.ltp - clamped_sl, 2)
+            target_price = round(depth_profile.ltp + target_3r_pts, 2)
+
+            conviction_str = "HIGH_PROBABILITY" if (p_conv >= 0.60 or depth_profile.verdict == "INSTITUTIONAL_ABSORPTION_CONFIRMED") else "NORMAL_PROBABILITY"
+            retest_state_str = "DIRECT_INSTITUTIONAL_ZONE_BURST"
+
+            self.trade_counter += 1
+            directive_str = self.session_lifecycle.thesis.strategy_directive if self.session_lifecycle.thesis else "ACTIVE"
+            flip_val = self.latest_gex_dex.zero_gamma_flip if self.latest_gex_dex else 0.0
+
+            logger.info("=" * 75)
+            logger.info(
+                f"[GATE AUDIT: ALL GATES QUALIFIED FOR DIRECT INSTITUTIONAL EXECUTION]\n"
+                f"  [PASS] Gate 1 (Futures Compass)    : PASS ({curr_fut_regime})\n"
+                f"  [PASS] Gate 2 (Institutional Zone) : PASS ({cand['source']}: {zone_level:.1f} | Spot={spot_price:.2f} | Dist={cand['dist']:+.1f} pts)\n"
+                f"  [PASS] Gate 3 (Cluster Dominance)  : PASS (Cluster PCR={self.latest_cluster_metrics.get('cluster_pcr', 1.0):.2f})\n"
+                f"  [PASS] Gate 3.1 (Session Thesis)   : PASS (Directive={directive_str})\n"
+                f"  [PASS] Gate 3.2 (Zero-Gamma Flip)  : PASS (Spot {spot_price:.1f} vs Flip {flip_val:.1f})\n"
+                f"  [PASS] Gate 3.3 (Adaptive Convict) : PASS (P={p_conv:.1%})\n"
+                f"  [PASS] Gate 4 (L2 Microstructure)  : PASS (Spread={depth_profile.spread:.2f} pts, Imb={depth_profile.depth_imbalance:+.1%}, Top2Ask={depth_profile.top2_ask_qty:,.0f} qty, Slip={depth_profile.estimated_slippage_pts:.2f} pts)"
+            )
+            logger.info("=" * 75)
+
+            signal = TradeSignal(
+                signal_id=f"SIG_DIZE_{self.trade_counter}_{timestamp.strftime('%H%M%S')}",
+                timestamp=timestamp,
+                direction=direction,
+                underlying=self.config.symbol,
+                strike=target_strike,
+                option_type=option_type,
+                expiry_date=self.weekly_expiry or "",
+                spot_at_signal=spot_price,
+                anchor_spot=zone_level,
+                anchor_option_high=depth_profile.ltp,
+                current_option_ltp=depth_profile.ltp,
+                initial_sl_pts=clamped_sl,
+                target_3r_pts=target_3r_pts,
+                target_price=target_price,
+                stop_loss_price=stop_loss_price,
+                conviction=conviction_str,
+                fuel_box_range=box_range,
+                cluster_pcr=self.latest_cluster_metrics.get("cluster_pcr", 1.0),
+                fut_state=curr_fut_regime,
+                retest_state=retest_state_str
+            )
+
+            logger.info("=" * 75)
+            logger.info(
+                f"[TRADE SIGNAL DISPATCHED: DIRECT INSTITUTIONAL ZONE EXECUTION]\n"
+                f"  - Direction   : {signal.direction} (Strike: {signal.strike:.0f} {signal.option_type} | Expiry: {signal.expiry_date})\n"
+                f"  - Spot Level  : {signal.spot_at_signal:.2f} (Zone Fortress: {signal.anchor_spot:.2f}, Dist={cand['dist']:+.1f} pts)\n"
+                f"  - Option Price: Entry LTP={signal.current_option_ltp:.2f} INR (Bid={depth_profile.bid_1:.2f} / Ask={depth_profile.ask_1:.2f} | Spread={depth_profile.spread:.2f} pts)\n"
+                f"  - Stop Loss   : {signal.stop_loss_price:.2f} INR (Risk: {signal.initial_sl_pts:.1f} pts, clamped between 4.5-16.0 pts)\n"
+                f"  - 3R Target   : {signal.target_price:.2f} INR (Target Gain: +{signal.target_3r_pts:.1f} pts | Pure 1:3 Execution)\n"
+                f"  - Order Book  : Imbalance={depth_profile.depth_imbalance:+.1%} | Top2 Ask Liquidity={depth_profile.top2_ask_qty:,.0f} | Slippage={depth_profile.estimated_slippage_pts:.2f} pts\n"
+                f"  - Gate Status : Futures={signal.fut_state} | Cluster PCR={signal.cluster_pcr:.2f} | Conviction={signal.conviction}"
+            )
+            logger.info("=" * 75)
+
+            if anchor:
+                anchor.active = False
+            self.zone_entry_cooldowns[zone_key] = timestamp
+            return signal
+
+        return None
+
+    # --------------------------------------------------------------------------
+    # Phase 6B: 1-Minute Retest Sweep & Dynamic Discount Execution (Legacy Fallback)
     # --------------------------------------------------------------------------
     def evaluate_1m_retest_sweeps(
         self,
@@ -939,7 +1265,7 @@ class NiftyDualEngineRunner:
                 spot_q = self.data_feed.get_spot_quote()
                 ltp = spot_q.get("ltp", 0.0)
                 if ltp <= 0.0:
-                    time.sleep(2.0)
+                    time.sleep(0.25)
                     continue
 
                 # 1. Maintain Real-time 1-Minute Candle
@@ -975,13 +1301,12 @@ class NiftyDualEngineRunner:
                 else:
                     self.current_3m_candle.update(ltp)
 
-                # 3. Intra-Trade Management (if in active trade)
+                # 3. Intra-Trade Management (High-Speed Single-Contract L2 Depth Quote < 30ms)
                 if self.active_position and self.active_position.active:
-                    spot_ltp, chain = self.data_feed.get_option_chain(self.weekly_expiry, strike_count=5)
-                    chain_by_strike = {float(item.get("strike", 0.0)): item for item in chain}
-                    curr_item = chain_by_strike.get(self.active_position.strike, {})
-                    opt_data = curr_item.get(self.active_position.option_type.lower(), {}) if curr_item else {}
-                    opt_ltp = float(opt_data.get("ltp", self.active_position.entry_price))
+                    depth_q = self.data_feed.get_option_depth_quote(self.active_position.symbol)
+                    opt_ltp = float(depth_q.get("ltp", self.active_position.entry_price))
+                    if opt_ltp <= 0.0:
+                        opt_ltp = self.active_position.entry_price
 
                     # Track running trade-lifetime high and low strictly SINCE trade entry
                     # (Prevents pre-trade morning day-extremes from triggering premature false exits)
@@ -999,7 +1324,7 @@ class NiftyDualEngineRunner:
                         current_low=self.active_position.trade_low
                     )
 
-                # 4. 1-Minute Retest Sweep Scanning (if not in trade)
+                # 4. Direct Institutional Zone Scanning (High-Speed Decoupled Loop: 250ms)
                 elif cur_t >= self.config.trading_start_time and cur_t <= self.config.trading_end_time:
                     c1 = self.current_1m_candle
 
@@ -1023,21 +1348,18 @@ class NiftyDualEngineRunner:
                             f"| 1m=[O:{c1.open:.1f} H:{c1.high:.1f} L:{c1.low:.1f} C:{c1.close:.1f}] "
                             f"| Futures={regime_str} "
                             f"| Anchors={len(self.sweep_engine.anchors)} (Nearest: {nearest_str}) "
-                            f"| Scanning..."
+                            f"| High-Speed Direct Zone Scanning (250ms)..."
                         )
 
-                    signal = self.evaluate_1m_retest_sweeps(
+                    signal = self.evaluate_direct_institutional_zone(
                         timestamp=now,
-                        spot_1m_open=c1.open,
-                        spot_1m_high=c1.high,
-                        spot_1m_low=c1.low,
-                        spot_1m_close=c1.close,
-                        spot_1m_volume=c1.volume
+                        spot_price=ltp,
+                        spot_volume=c1.volume if c1 else 0.0
                     )
                     if signal:
                         self.dispatch_entry_order(signal)
 
-                time.sleep(2.0)
+                time.sleep(0.25)
 
             except KeyboardInterrupt:
                 logger.info("[!] Manual termination requested. Shutting down runner...")

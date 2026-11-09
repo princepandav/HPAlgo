@@ -189,6 +189,7 @@ class EngineConfig:
     # Module 13: Option Market Depth (L2 Order Book) Microstructure Engine
     # --------------------------------------------------------------------------
     enable_option_depth_gate: bool = True        # Validate L2 market depth before order entry
+    zone_buffer_pts: float = 10.0                # Institutional Fortress Zone entry buffer (+/- 10 pts)
     max_allowed_spread_pts: float = 0.80         # Maximum bid-ask spread allowed (e.g. 0.80 pts)
     min_option_depth_imbalance: float = 0.12     # Min depth imbalance (+12% for CE buy, -12% for PE buy)
     min_top2_ask_liquidity_ratio: float = 1.2    # Top 2 ask levels must have >= 1.2x order lot quantity
