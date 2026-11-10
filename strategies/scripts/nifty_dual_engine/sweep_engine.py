@@ -82,7 +82,8 @@ class RetestSweepEngine:
         s_past = center["high"] if is_swing_high else center["low"]
         target_opt_type = "PE" if is_swing_high else "CE"
 
-        pivot_strike = round(center["close"] / self.config.strike_step) * self.config.strike_step
+        # Anchor strike precisely matches the pivot extreme price level
+        pivot_strike = round(s_past / self.config.strike_step) * self.config.strike_step
         pivot_spot_range = max(center["high"] - center["low"], right["high"] - right["low"], 5.0)
         max_opt_swing = max(8.0, pivot_spot_range * 0.65)
 
@@ -327,5 +328,72 @@ class RetestSweepEngine:
 
         return qualified_sweeps
 
-        return qualified_sweeps
+    # --------------------------------------------------------------------------
+    # 3. Dynamic Anchor Lifecycle & Polarity Inversion (Role Reversal)
+    # --------------------------------------------------------------------------
+    def prune_stale_anchors(self, current_time: datetime, max_age_mins: int = 90) -> int:
+        """
+        Evicts expired or consumed anchors to keep active memory bounded and eliminate O(N) scan waste.
+        Removes anchors that have been inactive or formed more than max_age_mins ago.
+        """
+        keys_to_remove = []
+        for key, anchor in self.anchors.items():
+            age_mins = (current_time - anchor.t_past).total_seconds() / 60.0
+            if not anchor.active and age_mins >= 15.0:
+                keys_to_remove.append(key)
+            elif age_mins > max_age_mins:
+                keys_to_remove.append(key)
+
+        for key in keys_to_remove:
+            del self.anchors[key]
+        return len(keys_to_remove)
+
+    def evaluate_polarity_inversion(
+        self,
+        spot_price: float,
+        current_time: datetime,
+        break_threshold_pts: float = 20.0
+    ) -> List[Dict[str, Any]]:
+        """
+        Detects Role Reversal (Polarity Inversion):
+          - Support broken downwards by >= 20 pts flips into Inverted Resistance.
+          - Resistance broken upwards by >= 20 pts flips into Inverted Support.
+        Returns list of inverted anchor events.
+        """
+        inversions = []
+        for key, anchor in self.anchors.items():
+            if not anchor.active:
+                continue
+
+            # Support broken decisively to the downside -> Inverted Resistance (Sell zone)
+            if anchor.zone_type == "SUPPORT" and spot_price < (anchor.s_past - break_threshold_pts):
+                anchor.original_zone_type = "SUPPORT"
+                anchor.zone_type = "RESISTANCE"
+                anchor.is_inverted = True
+                anchor.tier = "INVERTED_S_R"
+                anchor.strike = round(anchor.s_past / self.config.strike_step) * self.config.strike_step
+                inversions.append({
+                    "anchor_key": key,
+                    "old_type": "SUPPORT",
+                    "new_type": "RESISTANCE",
+                    "level": anchor.s_past,
+                    "spot": spot_price
+                })
+
+            # Resistance broken decisively to the upside -> Inverted Support (Buy zone)
+            elif anchor.zone_type == "RESISTANCE" and spot_price > (anchor.s_past + break_threshold_pts):
+                anchor.original_zone_type = "RESISTANCE"
+                anchor.zone_type = "SUPPORT"
+                anchor.is_inverted = True
+                anchor.tier = "INVERTED_S_R"
+                anchor.strike = round(anchor.s_past / self.config.strike_step) * self.config.strike_step
+                inversions.append({
+                    "anchor_key": key,
+                    "old_type": "RESISTANCE",
+                    "new_type": "SUPPORT",
+                    "level": anchor.s_past,
+                    "spot": spot_price
+                })
+
+        return inversions
 

@@ -90,6 +90,8 @@ class PastAnchor:
     pricing_source: str = "CONTEMPORANEOUS_CLAMPED"
     is_refined: bool = False
     snapshot: Optional['InstitutionalAnchorSnapshot'] = None
+    is_inverted: bool = False             # True if flipped from S->R or R->S (Role Reversal)
+    original_zone_type: Optional[str] = None # Original zone type prior to polarity inversion
 
 
 @dataclass
@@ -362,4 +364,41 @@ class OptionDepthProfile:
     is_liquid_for_fill: bool = True     # spread tight and top-2 ask liquidity >= order contracts
     estimated_slippage_pts: float = 0.0 # Expected impact cost
     verdict: str = "CONFIRMED"          # "INSTITUTIONAL_ABSORPTION_CONFIRMED", "WIDE_SPREAD_RISK", "INSUFFICIENT_LIQUIDITY"
+
+
+@dataclass
+class StrategicRegimeSnapshot:
+    """
+    Thread-safe immutable snapshot of the 3-minute strategic regime.
+    Swapped atomically by the asynchronous 3M worker thread.
+    """
+    timestamp: datetime
+    spot_price: float
+    fut_state: Dict[str, Any]
+    fuel_box: Optional[ConsolidationBox]
+    cluster_metrics: Dict[str, Any]
+    discovered_anchor: Optional[PastAnchor]
+    gex_dex_profile: Optional[Any]      # MarketExposureProfile
+    session_thesis: Optional[SessionThesis]
+    spot_atr_1m: float = 12.0
+    iv_estimate: float = 14.5
+    updated_at: datetime = field(default_factory=datetime.now)
+
+
+@dataclass
+class InstitutionalConsensusVerdict:
+    """
+    Unified Single-Pass Institutional Consensus Gate Result.
+    Replaces fragmented directional gates with a single Bayesian consensus.
+    """
+    approved: bool
+    direction: str                     # "BUY_CALL" or "BUY_PUT"
+    consensus_score: float             # [0.0, 1.0]: >= 0.60 qualified
+    conviction_tier: str               # "HIGH_CONVICTION" (>=0.75), "NORMAL_CONVICTION" (>=0.60), "REJECTED"
+    futures_score: float               # [0.0, 1.0]
+    cluster_score: float               # [0.0, 1.0]
+    thesis_score: float                # [0.0, 1.0]
+    gex_score: float                   # [0.0, 1.0]
+    hard_veto_reason: Optional[str] = None
+    telemetry_summary: str = ""
 

@@ -118,8 +118,9 @@ class OptionDepthMicrostructureEngine:
         min_liq_ratio = getattr(self.config, "min_top2_ask_liquidity_ratio", 1.2)
         max_slip = getattr(self.config, "max_tolerated_slippage_pts", 0.60)
 
-        # Dynamic spread tolerance: for deep ITM/expensive options (> 200 pts), scale spread allowance
-        dynamic_spread_limit = max(max_spread, ltp * 0.008)
+        # Dynamic spread tolerance: scales as max(0.80, LTP * 0.006)
+        spread_ratio = getattr(self.config, "spread_pct_ceiling", 0.006)
+        dynamic_spread_limit = max(max_spread, ltp * spread_ratio)
         is_spread_tight = (spread <= dynamic_spread_limit)
 
         # Buyer absorption for CE (bids >= +12% thicker than asks)
@@ -181,7 +182,9 @@ class OptionDepthMicrostructureEngine:
 
         # 1. Spread Sanity Check
         if not profile.is_spread_tight:
-            return False, f"DEPTH_VETO_SPREAD: Spread {profile.spread:.2f} pts exceeds ceiling {self.config.max_allowed_spread_pts:.2f} pts (Illiquid quote)."
+            spread_ratio = getattr(self.config, "spread_pct_ceiling", 0.006)
+            dyn_limit = max(getattr(self.config, "max_allowed_spread_pts", 0.80), profile.ltp * spread_ratio)
+            return False, f"DEPTH_VETO_SPREAD: Spread {profile.spread:.2f} pts exceeds ceiling {dyn_limit:.2f} pts (Illiquid quote)."
 
         # 2. Liquidity & Slippage Impact Check
         if not profile.is_liquid_for_fill:

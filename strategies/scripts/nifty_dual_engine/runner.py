@@ -21,7 +21,10 @@ import math
 import logging
 import argparse
 from datetime import datetime, date, time as dt_time, timedelta
-from typing import Dict, Any, List, Optional
+from typing import Dict, Any, List, Optional, Tuple
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+import threading
 import pandas as pd
 
 # Ensure package directory is in sys.path
@@ -44,7 +47,9 @@ try:
         TradeSignal,
         OvernightInventoryProfile,
         SessionThesis,
-        OptionDepthProfile
+        OptionDepthProfile,
+        StrategicRegimeSnapshot,
+        InstitutionalConsensusVerdict
     )
     from .futures_engine import FuturesPriceOIEngine
     from .fuel_engine import ConsolidationFuelEngine
@@ -68,7 +73,9 @@ except ImportError:
         TradeSignal,
         OvernightInventoryProfile,
         SessionThesis,
-        OptionDepthProfile
+        OptionDepthProfile,
+        StrategicRegimeSnapshot,
+        InstitutionalConsensusVerdict
     )
     from futures_engine import FuturesPriceOIEngine
     from fuel_engine import ConsolidationFuelEngine
@@ -156,6 +163,17 @@ class NiftyDualEngineRunner:
         self.latest_cluster_metrics: Dict[str, Any] = {"cluster_pcr": 1.0, "atm_pcr": 1.0}
         self.zone_entry_cooldowns: Dict[str, datetime] = {}
 
+        # Decoupled 3M Strategic Background Worker & Atomic Snapshot Swapper
+        self._strategic_lock = threading.Lock()
+        self._strategic_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="3M_StrategicWorker")
+        self._is_3m_worker_running: bool = False
+        self.latest_strategic_snapshot: Optional[StrategicRegimeSnapshot] = None
+
+        # 1-Minute ATR Tracking (Dynamic Zone Buffer)
+        self.recent_1m_tr_history: deque = deque(maxlen=14)
+        self.last_1m_candle_close: Optional[float] = None
+        self.rolling_1m_atr: float = 12.0
+
         # Intraday State Containers
         self.day_state = DayState(date=datetime.now().strftime("%Y-%m-%d"))
         self.active_position: Optional[TradePosition] = None
@@ -192,6 +210,11 @@ class NiftyDualEngineRunner:
         self.latest_gex_dex = None
         self.latest_cluster_metrics = {"cluster_pcr": 1.0, "atm_pcr": 1.0}
         self.zone_entry_cooldowns.clear()
+        self.latest_strategic_snapshot = None
+        self._is_3m_worker_running = False
+        self.recent_1m_tr_history.clear()
+        self.last_1m_candle_close = None
+        self.rolling_1m_atr = 12.0
 
         # Reset Day State
         self.day_state = DayState(date=now.strftime("%Y-%m-%d"))
@@ -320,6 +343,21 @@ class NiftyDualEngineRunner:
                 )
             logger.info("=" * 70)
 
+        # 2A. Prune Stale Anchors & Evaluate Polarity Inversion (Role Reversal)
+        pruned_count = self.sweep_engine.prune_stale_anchors(timestamp, max_age_mins=getattr(self.config, "anchor_max_age_mins", 90))
+        if pruned_count > 0:
+            logger.info(f"[*] Memory Hygiene: Pruned {pruned_count} stale/inactive anchor(s) from memory.")
+
+        if getattr(self.config, "enable_polarity_inversion", True):
+            inversions = self.sweep_engine.evaluate_polarity_inversion(
+                spot_close, timestamp, break_threshold_pts=getattr(self.config, "polarity_break_threshold_pts", 20.0)
+            )
+            for inv in inversions:
+                logger.info(
+                    f"[POLARITY INVERSION (ROLE REVERSAL)] Anchor at {inv['level']:.1f} flipped from "
+                    f"{inv['old_type']} to {inv['new_type']}! (Spot={inv['spot']:.1f})"
+                )
+
         # 3. Component 1: Futures Price-OI State & 10-Point Order Flow Footprint (Phase 3)
         fut_q = self.data_feed.get_futures_quote()
         fut_state = self.futures_engine.update(
@@ -409,6 +447,23 @@ class NiftyDualEngineRunner:
             f"State={gex_dex_prof.regime_state}"
         )
 
+        # Create immutable thread-safe snapshot and atomically swap
+        snapshot = StrategicRegimeSnapshot(
+            timestamp=timestamp,
+            spot_price=spot_close,
+            fut_state=fut_state,
+            fuel_box=fuel_box,
+            cluster_metrics=cluster_metrics,
+            discovered_anchor=discovered_anchor,
+            gex_dex_profile=gex_dex_prof,
+            session_thesis=thesis,
+            spot_atr_1m=self.rolling_1m_atr,
+            iv_estimate=gex_dex_prof.market_iv if (gex_dex_prof and hasattr(gex_dex_prof, "market_iv")) else 14.5,
+            updated_at=datetime.now()
+        )
+        with self._strategic_lock:
+            self.latest_strategic_snapshot = snapshot
+
         return {
             "timestamp": timestamp,
             "fut_state": fut_state,
@@ -420,24 +475,290 @@ class NiftyDualEngineRunner:
         }
 
     # --------------------------------------------------------------------------
+    # Decoupled Asynchronous Strategic Background Worker & Dynamic Estimators
+    # --------------------------------------------------------------------------
+    def trigger_async_3m_strategic_update(
+        self,
+        timestamp: datetime,
+        spot_open: float,
+        spot_high: float,
+        spot_low: float,
+        spot_close: float,
+        spot_volume: float = 0.0
+    ):
+        """
+        Submits process_3m_strategic_update to the background thread pool
+        if not already running, decoupling heavy calculations from the 250ms tick execution loop.
+        """
+        if self._is_3m_worker_running:
+            logger.warning("[STRATEGIC WORKER] 3M strategic calculation is still executing for previous bar. Skipping duplicate trigger.")
+            return
+
+        def _worker():
+            self._is_3m_worker_running = True
+            try:
+                self.process_3m_strategic_update(
+                    timestamp=timestamp,
+                    spot_open=spot_open,
+                    spot_high=spot_high,
+                    spot_low=spot_low,
+                    spot_close=spot_close,
+                    spot_volume=spot_volume
+                )
+            except Exception as e:
+                logger.exception(f"Error in async 3M strategic background worker: {e}")
+            finally:
+                self._is_3m_worker_running = False
+
+        self._strategic_executor.submit(_worker)
+
+    def update_1m_atr(self, candle: RealtimeCandle):
+        """
+        Calculates 1-minute True Range and updates rolling 14-period ATR.
+        """
+        if candle is None:
+            return
+        tr = candle.high - candle.low
+        if self.last_1m_candle_close is not None:
+            tr = max(tr, abs(candle.high - self.last_1m_candle_close), abs(candle.low - self.last_1m_candle_close))
+        self.last_1m_candle_close = candle.close
+        self.recent_1m_tr_history.append(tr)
+        if self.recent_1m_tr_history:
+            self.rolling_1m_atr = sum(self.recent_1m_tr_history) / len(self.recent_1m_tr_history)
+
+    def get_dynamic_zone_buffer(self) -> float:
+        """
+        Calculates dynamic zone buffer scaled with 1m Spot ATR:
+        max(min_zone_buffer_pts, rolling_1m_atr * atr_zone_buffer_mult)
+        Default: max(8.0, ATR_1m * 0.60)
+        """
+        if not getattr(self.config, "enable_dynamic_zone_buffer", True):
+            return getattr(self.config, "zone_buffer_pts", 10.0)
+        min_buf = getattr(self.config, "min_zone_buffer_pts", 8.0)
+        mult = getattr(self.config, "atr_zone_buffer_mult", 0.60)
+        dyn_buf = max(min_buf, self.rolling_1m_atr * mult)
+        return round(dyn_buf, 2)
+
+    def calculate_dynamic_atm_threshold(
+        self,
+        spot_price: float,
+        dte_days: Optional[float] = None,
+        iv_pct: Optional[float] = None
+    ) -> float:
+        """
+        Dynamically scales the ATM premium ceiling based on DTE and implied volatility.
+        Formula: max(min_floor, 0.40 * Spot * (IV/100) * sqrt(max(DTE, 0.25) / 365) * 1.35)
+        """
+        if not getattr(self.config, "enable_dynamic_atm_threshold", True):
+            return getattr(self.config, "max_atm_premium_threshold", 150.0)
+
+        floor_val = getattr(self.config, "min_atm_threshold_floor", 75.0)
+
+        if dte_days is None:
+            dte_days = 2.0
+            if self.weekly_expiry:
+                try:
+                    exp_dt = pd.to_datetime(self.weekly_expiry).date()
+                    cur_dt = datetime.now().date()
+                    diff_days = (exp_dt - cur_dt).days
+                    dte_days = max(0.1, float(diff_days))
+                except Exception:
+                    dte_days = 2.0
+
+        if iv_pct is None:
+            iv_pct = 13.5
+            if self.latest_gex_dex and hasattr(self.latest_gex_dex, "market_iv"):
+                iv_pct = getattr(self.latest_gex_dex, "market_iv", 13.5)
+            elif self.latest_gex_dex and hasattr(self.latest_gex_dex, "strikes"):
+                atm_s = round(spot_price / self.config.strike_step) * self.config.strike_step
+                if atm_s in self.latest_gex_dex.strikes:
+                    iv_pct = self.latest_gex_dex.strikes[atm_s].iv * 100.0 if self.latest_gex_dex.strikes[atm_s].iv < 1.0 else self.latest_gex_dex.strikes[atm_s].iv
+
+        sigma = max(0.08, iv_pct / 100.0 if iv_pct > 1.0 else iv_pct)
+        t_years = max(0.1, dte_days) / 365.0
+        est_atm_prem = 0.40 * spot_price * sigma * math.sqrt(t_years) * 1.35
+        dyn_thresh = max(floor_val, est_atm_prem)
+        return round(dyn_thresh, 1)
+
+    def evaluate_institutional_consensus(
+        self,
+        zone_type: str,
+        spot_price: float
+    ) -> InstitutionalConsensusVerdict:
+        """
+        Evaluates a unified single-pass Bayesian consensus score across:
+          1. Futures Price-OI Compass (weight 0.30)
+          2. Cluster PCR Dominance (weight 0.25)
+          3. Session Thesis Alignment (weight 0.25)
+          4. GEX/DEX Adaptive Conviction (weight 0.20)
+        Enforces structural physical hard vetoes (Zero Gamma Flip & Strong Thesis Contradiction).
+        Qualifies trade entry if consensus_score >= consensus_qualification_threshold (default 0.60).
+        """
+        option_type = "CE" if zone_type == "SUPPORT" else "PE"
+        direction = "BUY_CALL" if option_type == "CE" else "BUY_PUT"
+
+        # Check Hard Veto 1: Spot below Zero Gamma Flip for Call buys (waterfall cascade risk)
+        if self.latest_gex_dex:
+            if option_type == "CE" and spot_price < self.latest_gex_dex.zero_gamma_flip:
+                return InstitutionalConsensusVerdict(
+                    approved=False,
+                    direction=direction,
+                    consensus_score=0.0,
+                    conviction_tier="REJECTED",
+                    futures_score=0.0,
+                    cluster_score=0.0,
+                    thesis_score=0.0,
+                    gex_score=0.0,
+                    hard_veto_reason=f"Spot ({spot_price:.1f}) is below Zero Gamma Flip ({self.latest_gex_dex.zero_gamma_flip:.1f}). Cascade risk vetoes Calls.",
+                    telemetry_summary="Hard Veto: Zero Gamma Flip Breached"
+                )
+
+        # Check Hard Veto 2: Session Thesis Contradiction
+        thesis_allowed, thesis_reason = self.session_lifecycle.is_trade_allowed_by_thesis(f"BUY_{option_type}")
+        if not thesis_allowed and self.session_lifecycle.is_thesis_locked:
+            return InstitutionalConsensusVerdict(
+                approved=False,
+                direction=direction,
+                consensus_score=0.0,
+                conviction_tier="REJECTED",
+                futures_score=0.0,
+                cluster_score=0.0,
+                thesis_score=0.0,
+                gex_score=0.0,
+                hard_veto_reason=f"Institutional Thesis Veto: {thesis_reason}",
+                telemetry_summary="Hard Veto: Session Thesis Contradiction"
+            )
+
+        # 1. Sub-Score: Futures Price-OI Compass (Weight 0.30)
+        recent_regimes = self.futures_engine.get_recent_regimes(1)
+        curr_fut_regime = recent_regimes[0] if recent_regimes else "NEUTRAL"
+        abs_flag = self.futures_engine.futures_history[-1].get("absorption_flag", "NONE") if self.futures_engine.futures_history else "NONE"
+
+        w_fut = 0.30
+        if zone_type == "SUPPORT":
+            if curr_fut_regime in ("LONG_BUILDUP", "SHORT_COVERING"):
+                s_fut = 1.0
+            elif curr_fut_regime == "NEUTRAL":
+                s_fut = 0.65
+            elif abs_flag == "BULLISH_ABSORPTION":
+                s_fut = 0.75
+            elif curr_fut_regime == "LONG_UNWINDING":
+                s_fut = 0.30
+            else:  # SHORT_BUILDUP
+                s_fut = 0.10
+        else:  # RESISTANCE
+            if curr_fut_regime in ("SHORT_BUILDUP", "LONG_UNWINDING"):
+                s_fut = 1.0
+            elif curr_fut_regime == "NEUTRAL":
+                s_fut = 0.65
+            elif abs_flag == "BEARISH_ABSORPTION":
+                s_fut = 0.75
+            elif curr_fut_regime == "SHORT_COVERING":
+                s_fut = 0.30
+            else:  # LONG_BUILDUP
+                s_fut = 0.10
+
+        # 2. Sub-Score: Cluster PCR Dominance (Weight 0.25)
+        w_cluster = 0.25
+        cluster_pcr = float(self.latest_cluster_metrics.get("cluster_pcr", 1.0))
+        if zone_type == "SUPPORT":
+            if cluster_pcr >= 1.25:
+                s_cluster = 1.0
+            elif cluster_pcr >= 1.00:
+                s_cluster = 0.50 + 0.50 * ((cluster_pcr - 1.00) / 0.25)
+            elif cluster_pcr >= 0.85:
+                s_cluster = 0.40
+            else:
+                s_cluster = 0.15
+        else:  # RESISTANCE
+            if cluster_pcr <= 0.80:
+                s_cluster = 1.0
+            elif cluster_pcr <= 1.00:
+                s_cluster = 0.50 + 0.50 * ((1.00 - cluster_pcr) / 0.20)
+            elif cluster_pcr <= 1.15:
+                s_cluster = 0.40
+            else:
+                s_cluster = 0.15
+
+        # 3. Sub-Score: Session Thesis Alignment (Weight 0.25)
+        w_thesis = 0.25
+        if not self.session_lifecycle.is_thesis_locked:
+            s_thesis = 0.70  # Neutral baseline before thesis lock
+        else:
+            directive = self.session_lifecycle.thesis.strategy_directive if self.session_lifecycle.thesis else "ACTIVE"
+            if (option_type == "CE" and "CALL" in directive) or (option_type == "PE" and "PUT" in directive):
+                s_thesis = 1.0
+            elif "BOTH" in directive or directive in ("RANGE_BOUND_TWO_WAY", "ACTIVE"):
+                s_thesis = 0.80
+            else:
+                s_thesis = 0.20
+
+        # 4. Sub-Score: GEX / DEX Adaptive Conviction (Weight 0.20)
+        w_gex = 0.20
+        if self.latest_gex_dex:
+            p_conv = self.latest_gex_dex.p_bullish_conviction if option_type == "CE" else self.latest_gex_dex.p_bearish_conviction
+            s_gex = min(1.0, max(0.0, p_conv))
+        else:
+            s_gex = 0.50
+
+        total_consensus = (w_fut * s_fut) + (w_cluster * s_cluster) + (w_thesis * s_thesis) + (w_gex * s_gex)
+        total_consensus = round(total_consensus, 4)
+
+        thresh = getattr(self.config, "consensus_qualification_threshold", 0.60)
+        approved = (total_consensus >= thresh)
+
+        if total_consensus >= 0.75:
+            conviction_tier = "HIGH_CONVICTION"
+        elif approved:
+            conviction_tier = "NORMAL_CONVICTION"
+        else:
+            conviction_tier = "REJECTED"
+
+        summary = (
+            f"Consensus={total_consensus:.1%} [Fut({s_fut:.2f})*0.30 + "
+            f"PCR({s_cluster:.2f})*0.25 + Thesis({s_thesis:.2f})*0.25 + GEX({s_gex:.2f})*0.20]"
+        )
+
+        return InstitutionalConsensusVerdict(
+            approved=approved,
+            direction=direction,
+            consensus_score=total_consensus,
+            conviction_tier=conviction_tier,
+            futures_score=s_fut,
+            cluster_score=s_cluster,
+            thesis_score=s_thesis,
+            gex_score=s_gex,
+            hard_veto_reason=None if approved else f"Consensus score {total_consensus:.1%} < {thresh:.0%} threshold",
+            telemetry_summary=summary
+        )
+
+    # --------------------------------------------------------------------------
+    # --------------------------------------------------------------------------
     # Phase 6A: Direct Institutional Zone Execution (DIZE) & L2 Microstructure Gate
     # --------------------------------------------------------------------------
     def evaluate_direct_institutional_zone(
         self,
         timestamp: datetime,
         spot_price: float,
-        spot_volume: float = 0.0
+        spot_volume: float = 0.0,
+        futures_volume: float = 0.0
     ) -> Optional[TradeSignal]:
         """
         Direct Institutional Zone Execution (DIZE):
         Replaces the lagging 1-minute sweep/retest candle wait and fragile consolidation
         fuel box veto with instant execution when Spot enters an Institutional Fortress Zone
-        (+/- 10.0 pts) and the target option's live 5-level market depth confirms institutional
-        absorption, tight bid-ask spread (<= 0.80 pts), and sufficient book liquidity.
+        (dynamic buffer based on 1m ATR) and the target option's live 5-level market depth confirms
+        institutional absorption, dynamic bid-ask spread, and sufficient book liquidity.
         """
+        # Resolve futures volume to prevent false zero-volume midday lockouts on index spot
+        fut_vol = futures_volume
+        if fut_vol <= 0.0:
+            fut_q_quick = self.data_feed.get_futures_quote()
+            fut_vol = float(fut_q_quick.get("volume", 0.0))
+
         # 1. Session & Portfolio Permissions Gate
         allowed, reason = self.risk_engine.is_session_trade_allowed(
-            timestamp, self.day_state, spot_volume=spot_volume
+            timestamp, self.day_state, spot_volume=spot_volume, futures_volume=fut_vol
         )
         if not allowed:
             if timestamp.second == 0 and timestamp.minute % 5 == 0:
@@ -448,7 +769,8 @@ class NiftyDualEngineRunner:
         if self.active_position and self.active_position.active:
             return None
 
-        zone_buffer = getattr(self.config, "zone_buffer_pts", 10.0)
+        # Dynamic zone buffer scaled with 1m Spot ATR
+        zone_buffer = self.get_dynamic_zone_buffer()
 
         # 2. Discover Candidate Institutional Fortress Zones
         candidate_zones: List[Dict[str, Any]] = []
@@ -528,75 +850,93 @@ class NiftyDualEngineRunner:
             logger.info(
                 f"[INSTITUTIONAL FORTRESS ZONE ENTRY {timestamp.strftime('%H:%M:%S')}]\n"
                 f"  - Fortress Zone : {zone_type} at {zone_level:.1f} (Source: {cand['source']})\n"
-                f"  - Spot Proximity: Spot={spot_price:.2f} | Distance={cand['dist']:+.1f} pts (Tolerance: +/-{zone_buffer:.1f} pts)\n"
+                f"  - Spot Proximity: Spot={spot_price:.2f} | Distance={cand['dist']:+.1f} pts (Dynamic Tolerance: +/-{zone_buffer:.1f} pts, ATR={self.rolling_1m_atr:.1f})\n"
                 f"  - Target Setup  : {direction} ({option_type} on NIFTY)\n"
                 f"  - Commencing Real-Time Macro & L2 Microstructure Verification..."
             )
             logger.info("=" * 75)
 
-            # ------------------------------------------------------------------
-            # Gate 1: Macro Compass (Futures Price-OI State)
-            # ------------------------------------------------------------------
-            if zone_type == "SUPPORT" and not self.futures_engine.is_support_qualified(curr_fut_regime, abs_flag):
-                logger.warning(
-                    f"[GATE 1 VETO: FUTURES STATE] {direction} rejected: Futures regime is {curr_fut_regime} "
-                    f"(Collapsing Floor! Requires LONG_BUILDUP, SHORT_COVERING, or NEUTRAL)."
-                )
-                continue
-            if zone_type == "RESISTANCE" and not self.futures_engine.is_resistance_qualified(curr_fut_regime, abs_flag):
-                logger.warning(
-                    f"[GATE 1 VETO: FUTURES STATE] {direction} rejected: Futures regime is {curr_fut_regime} "
-                    f"(Requires SHORT_BUILDUP, LONG_UNWINDING, or NEUTRAL)."
-                )
-                continue
-
-            # ------------------------------------------------------------------
-            # Gate 2: Consolidation Fuel Telemetry (Observability Only - No Veto)
-            # ------------------------------------------------------------------
-            logger.info(
-                f"[GATE 2 DIAGNOSTIC: FUEL TELEMETRY] Fuel State: Range={box_range:.1f} pts across {box_bars} bars "
-                f"| Institutional direct zone entry active (Fragile box veto eliminated)."
-            )
-
-            # ------------------------------------------------------------------
-            # Gate 3: 5-Strike Cluster PCR Dominance
-            # ------------------------------------------------------------------
-            opt_val = self.cluster_engine.validate_option_dominance(zone_type, self.latest_cluster_metrics)
-            if not opt_val["approved"]:
-                req_str = ">= 1.25 (Put writers dominate)" if zone_type == "SUPPORT" else "<= 0.80 (Call writers dominate)"
-                logger.warning(
-                    f"[GATE 3 VETO: CLUSTER DOMINANCE] Cluster PCR rejected for {zone_type}: {opt_val['reason']} "
-                    f"(Current Cluster PCR={self.latest_cluster_metrics.get('cluster_pcr', 1.0):.2f}, Threshold {req_str})."
-                )
-                continue
-
-            # ------------------------------------------------------------------
-            # Gate 3.1: Institutional Session Thesis Gatekeeper
-            # ------------------------------------------------------------------
-            thesis_allowed, thesis_reason = self.session_lifecycle.is_trade_allowed_by_thesis(f"BUY_{option_type}")
-            if not thesis_allowed:
-                logger.warning(f"[GATE 3.1 VETO: INSTITUTIONAL THESIS] {thesis_reason}")
-                continue
-
-            # ------------------------------------------------------------------
-            # Gate 3.2: GEX / DEX Adaptive Exposure Gatekeeper
-            # ------------------------------------------------------------------
+            # Single-Pass Institutional Consensus Gate vs Legacy Multi-Gate
+            use_consensus = getattr(self.config, "enable_unified_consensus_gate", True)
+            consensus: Optional[InstitutionalConsensusVerdict] = None
             p_conv = 0.50
-            if self.latest_gex_dex:
-                if option_type == "CE" and spot_price < self.latest_gex_dex.zero_gamma_flip:
+
+            if use_consensus:
+                consensus = self.evaluate_institutional_consensus(zone_type, spot_price)
+                if not consensus.approved:
                     logger.warning(
-                        f"[GATE 3.2 VETO: GEX ZERO FLIP] Spot ({spot_price:.1f}) is below Zero Gamma Flip ({self.latest_gex_dex.zero_gamma_flip:.1f}). "
-                        f"Dealers net short gamma (Waterfall cascade risk). All Call entries vetoed."
+                        f"[CONSENSUS GATE VETO] {direction} at {zone_level:.1f} rejected: "
+                        f"{consensus.hard_veto_reason} | {consensus.telemetry_summary}"
+                    )
+                    continue
+                logger.info(
+                    f"[PASS] Single-Pass Institutional Consensus: Score={consensus.consensus_score:.1%} "
+                    f"({consensus.conviction_tier}) | {consensus.telemetry_summary}"
+                )
+                p_conv = consensus.gex_score
+            else:
+                # ------------------------------------------------------------------
+                # Gate 1: Macro Compass (Futures Price-OI State)
+                # ------------------------------------------------------------------
+                if zone_type == "SUPPORT" and not self.futures_engine.is_support_qualified(curr_fut_regime, abs_flag):
+                    logger.warning(
+                        f"[GATE 1 VETO: FUTURES STATE] {direction} rejected: Futures regime is {curr_fut_regime} "
+                        f"(Collapsing Floor! Requires LONG_BUILDUP, SHORT_COVERING, or NEUTRAL)."
+                    )
+                    continue
+                if zone_type == "RESISTANCE" and not self.futures_engine.is_resistance_qualified(curr_fut_regime, abs_flag):
+                    logger.warning(
+                        f"[GATE 1 VETO: FUTURES STATE] {direction} rejected: Futures regime is {curr_fut_regime} "
+                        f"(Requires SHORT_BUILDUP, LONG_UNWINDING, or NEUTRAL)."
                     )
                     continue
 
-                p_conv = self.latest_gex_dex.p_bullish_conviction if option_type == "CE" else self.latest_gex_dex.p_bearish_conviction
-                if p_conv < 0.35:
+                # ------------------------------------------------------------------
+                # Gate 2: Consolidation Fuel Telemetry (Observability Only - No Veto)
+                # ------------------------------------------------------------------
+                logger.info(
+                    f"[GATE 2 DIAGNOSTIC: FUEL TELEMETRY] Fuel State: Range={box_range:.1f} pts across {box_bars} bars "
+                    f"| Institutional direct zone entry active (Fragile box veto eliminated)."
+                )
+
+                # ------------------------------------------------------------------
+                # Gate 3: 5-Strike Cluster PCR Dominance
+                # ------------------------------------------------------------------
+                opt_val = self.cluster_engine.validate_option_dominance(zone_type, self.latest_cluster_metrics)
+                if not opt_val["approved"]:
+                    req_str = ">= 1.25 (Put writers dominate)" if zone_type == "SUPPORT" else "<= 0.80 (Call writers dominate)"
                     logger.warning(
-                        f"[GATE 3.3 VETO: ADAPTIVE PROBABILITY] Insufficient institutional conviction for {option_type}: "
-                        f"P={p_conv:.1%} < 35.0% adaptive baseline. Trade blocked."
+                        f"[GATE 3 VETO: CLUSTER DOMINANCE] Cluster PCR rejected for {zone_type}: {opt_val['reason']} "
+                        f"(Current Cluster PCR={self.latest_cluster_metrics.get('cluster_pcr', 1.0):.2f}, Threshold {req_str})."
                     )
                     continue
+
+                # ------------------------------------------------------------------
+                # Gate 3.1: Institutional Session Thesis Gatekeeper
+                # ------------------------------------------------------------------
+                thesis_allowed, thesis_reason = self.session_lifecycle.is_trade_allowed_by_thesis(f"BUY_{option_type}")
+                if not thesis_allowed:
+                    logger.warning(f"[GATE 3.1 VETO: INSTITUTIONAL THESIS] {thesis_reason}")
+                    continue
+
+                # ------------------------------------------------------------------
+                # Gate 3.2: GEX / DEX Adaptive Exposure Gatekeeper
+                # ------------------------------------------------------------------
+                if self.latest_gex_dex:
+                    if option_type == "CE" and spot_price < self.latest_gex_dex.zero_gamma_flip:
+                        logger.warning(
+                            f"[GATE 3.2 VETO: GEX ZERO FLIP] Spot ({spot_price:.1f}) is below Zero Gamma Flip ({self.latest_gex_dex.zero_gamma_flip:.1f}). "
+                            f"Dealers net short gamma (Waterfall cascade risk). All Call entries vetoed."
+                        )
+                        continue
+
+                    p_conv = self.latest_gex_dex.p_bullish_conviction if option_type == "CE" else self.latest_gex_dex.p_bearish_conviction
+                    if p_conv < 0.35:
+                        logger.warning(
+                            f"[GATE 3.3 VETO: ADAPTIVE PROBABILITY] Insufficient institutional conviction for {option_type}: "
+                            f"P={p_conv:.1%} < 35.0% adaptive baseline. Trade blocked."
+                        )
+                        continue
 
             # ------------------------------------------------------------------
             # Gate 4: Strike Selection & Target Option L2 Order Book Microstructure
@@ -616,8 +956,8 @@ class NiftyDualEngineRunner:
             target_symbol = atm_symbol
             target_depth_q = atm_depth_q
 
-            # Premium threshold: If ATM premium > 150 pts, pick OTM-1 (Delta ~0.38)
-            max_prem = getattr(self.config, "max_atm_premium_threshold", 150.0)
+            # Dynamic Premium threshold: Scale ceiling dynamically based on DTE and IV
+            max_prem = self.calculate_dynamic_atm_threshold(spot_price)
             if atm_ltp > max_prem:
                 otm_strike = (atm_strike + self.config.strike_step) if option_type == "CE" else (atm_strike - self.config.strike_step)
                 otm_symbol = f"NIFTY{clean_exp}{int(otm_strike)}{option_type}"
@@ -670,7 +1010,11 @@ class NiftyDualEngineRunner:
             stop_loss_price = round(depth_profile.ltp - clamped_sl, 2)
             target_price = round(depth_profile.ltp + target_3r_pts, 2)
 
-            conviction_str = "HIGH_PROBABILITY" if (p_conv >= 0.60 or depth_profile.verdict == "INSTITUTIONAL_ABSORPTION_CONFIRMED") else "NORMAL_PROBABILITY"
+            if use_consensus and consensus:
+                conviction_str = "HIGH_PROBABILITY" if (consensus.conviction_tier == "HIGH_CONVICTION" or depth_profile.verdict == "INSTITUTIONAL_ABSORPTION_CONFIRMED") else "NORMAL_PROBABILITY"
+            else:
+                conviction_str = "HIGH_PROBABILITY" if (p_conv >= 0.60 or depth_profile.verdict == "INSTITUTIONAL_ABSORPTION_CONFIRMED") else "NORMAL_PROBABILITY"
+
             retest_state_str = "DIRECT_INSTITUTIONAL_ZONE_BURST"
 
             self.trade_counter += 1
@@ -680,13 +1024,13 @@ class NiftyDualEngineRunner:
             logger.info("=" * 75)
             logger.info(
                 f"[GATE AUDIT: ALL GATES QUALIFIED FOR DIRECT INSTITUTIONAL EXECUTION]\n"
-                f"  [PASS] Gate 1 (Futures Compass)    : PASS ({curr_fut_regime})\n"
-                f"  [PASS] Gate 2 (Institutional Zone) : PASS ({cand['source']}: {zone_level:.1f} | Spot={spot_price:.2f} | Dist={cand['dist']:+.1f} pts)\n"
-                f"  [PASS] Gate 3 (Cluster Dominance)  : PASS (Cluster PCR={self.latest_cluster_metrics.get('cluster_pcr', 1.0):.2f})\n"
-                f"  [PASS] Gate 3.1 (Session Thesis)   : PASS (Directive={directive_str})\n"
-                f"  [PASS] Gate 3.2 (Zero-Gamma Flip)  : PASS (Spot {spot_price:.1f} vs Flip {flip_val:.1f})\n"
-                f"  [PASS] Gate 3.3 (Adaptive Convict) : PASS (P={p_conv:.1%})\n"
-                f"  [PASS] Gate 4 (L2 Microstructure)  : PASS (Spread={depth_profile.spread:.2f} pts, Imb={depth_profile.depth_imbalance:+.1%}, Top2Ask={depth_profile.top2_ask_qty:,.0f} qty, Slip={depth_profile.estimated_slippage_pts:.2f} pts)"
+                f"  [PASS] Single-Pass Consensus      : {'PASS (' + consensus.telemetry_summary + ')' if (use_consensus and consensus) else 'N/A'}\n"
+                f"  [PASS] Institutional Zone Entry   : PASS ({cand['source']}: {zone_level:.1f} | Spot={spot_price:.2f} | Dist={cand['dist']:+.1f} pts | Buffer=+/-{zone_buffer:.1f} pts)\n"
+                f"  [PASS] Futures Compass Regime     : PASS ({curr_fut_regime})\n"
+                f"  [PASS] Cluster Dominance Status   : PASS (Cluster PCR={self.latest_cluster_metrics.get('cluster_pcr', 1.0):.2f})\n"
+                f"  [PASS] Session Thesis Alignment   : PASS (Directive={directive_str})\n"
+                f"  [PASS] GEX / DEX Exposure Check   : PASS (Spot {spot_price:.1f} vs Flip {flip_val:.1f} | Conviction={p_conv:.1%})\n"
+                f"  [PASS] L2 Microstructure Gate     : PASS (Spread={depth_profile.spread:.2f} pts, Imb={depth_profile.depth_imbalance:+.1%}, Top2Ask={depth_profile.top2_ask_qty:,.0f} qty, Slip={depth_profile.estimated_slippage_pts:.2f} pts)"
             )
             logger.info("=" * 75)
 
@@ -719,7 +1063,7 @@ class NiftyDualEngineRunner:
                 f"  - Direction   : {signal.direction} (Strike: {signal.strike:.0f} {signal.option_type} | Expiry: {signal.expiry_date})\n"
                 f"  - Spot Level  : {signal.spot_at_signal:.2f} (Zone Fortress: {signal.anchor_spot:.2f}, Dist={cand['dist']:+.1f} pts)\n"
                 f"  - Option Price: Entry LTP={signal.current_option_ltp:.2f} INR (Bid={depth_profile.bid_1:.2f} / Ask={depth_profile.ask_1:.2f} | Spread={depth_profile.spread:.2f} pts)\n"
-                f"  - Stop Loss   : {signal.stop_loss_price:.2f} INR (Risk: {signal.initial_sl_pts:.1f} pts, clamped between 4.5-16.0 pts)\n"
+                f"  - Stop Loss   : {signal.stop_loss_price:.2f} INR (Risk: {signal.initial_sl_pts:.1f} pts, clamped between {self.config.min_sl_floor_pts:.1f}-{self.config.max_option_sl_ceiling_pts:.1f} pts)\n"
                 f"  - 3R Target   : {signal.target_price:.2f} INR (Target Gain: +{signal.target_3r_pts:.1f} pts | Pure 1:3 Execution)\n"
                 f"  - Order Book  : Imbalance={depth_profile.depth_imbalance:+.1%} | Top2 Ask Liquidity={depth_profile.top2_ask_qty:,.0f} | Slippage={depth_profile.estimated_slippage_pts:.2f} pts\n"
                 f"  - Gate Status : Futures={signal.fut_state} | Cluster PCR={signal.cluster_pcr:.2f} | Conviction={signal.conviction}"
@@ -750,8 +1094,10 @@ class NiftyDualEngineRunner:
         Runs all 4 quantitative validation gates before generating a signal.
         """
         # Session & Portfolio Permissions Gate
+        fut_q_quick = self.data_feed.get_futures_quote()
+        fut_vol = float(fut_q_quick.get("volume", 0.0))
         allowed, reason = self.risk_engine.is_session_trade_allowed(
-            timestamp, self.day_state, spot_volume=spot_1m_volume
+            timestamp, self.day_state, spot_volume=spot_1m_volume, futures_volume=fut_vol
         )
         if not allowed:
             if timestamp.minute % 5 == 0 and timestamp.second < 2:
@@ -1268,16 +1614,18 @@ class NiftyDualEngineRunner:
                     time.sleep(0.25)
                     continue
 
-                # 1. Maintain Real-time 1-Minute Candle
+                # 1. Maintain Real-time 1-Minute Candle & Update Rolling 1m ATR
                 m1_start = now.replace(second=0, microsecond=0)
                 if self.current_1m_candle is None:
                     self.current_1m_candle = RealtimeCandle(m1_start, ltp)
                 elif self.current_1m_candle.bar_start != m1_start:
+                    prev_1m = self.current_1m_candle
+                    self.update_1m_atr(prev_1m)
                     self.current_1m_candle = RealtimeCandle(m1_start, ltp)
                 else:
                     self.current_1m_candle.update(ltp)
 
-                # 2. Maintain Real-time 3-Minute Candle & Trigger 3M Strategic Regime on Completion
+                # 2. Maintain Real-time 3-Minute Candle & Trigger Decoupled 3M Strategic Regime Worker
                 m3_val = (now.minute // 3) * 3
                 m3_start = now.replace(minute=m3_val, second=0, microsecond=0)
                 if self.current_3m_candle is None:
@@ -1289,7 +1637,8 @@ class NiftyDualEngineRunner:
                         f"O={prev_3m.open:.1f} H={prev_3m.high:.1f} L={prev_3m.low:.1f} C={prev_3m.close:.1f} "
                         f"| Range={prev_3m.high - prev_3m.low:.1f} pts"
                     )
-                    self.process_3m_strategic_update(
+                    # Non-blocking async execution: decouples 1.5-2.0s calculation from 250ms tick loop
+                    self.trigger_async_3m_strategic_update(
                         timestamp=prev_3m.bar_start,
                         spot_open=prev_3m.open,
                         spot_high=prev_3m.high,

@@ -297,7 +297,8 @@ class InstitutionalRiskEngine:
         self,
         current_time: datetime,
         day_state: DayState,
-        spot_volume: float = 0.0
+        spot_volume: float = 0.0,
+        futures_volume: float = 0.0
     ) -> Tuple[bool, str]:
         """
         Checks all portfolio circuit breakers, daily limits, and regime filters.
@@ -333,8 +334,10 @@ class InstitutionalRiskEngine:
         # Midday Trap Filter (11:30 - 12:45)
         if self.config.enable_midday_trap_filter:
             if self.config.midday_trap_start <= cur_t <= self.config.midday_trap_end:
-                if spot_volume < self.config.midday_min_volume:
-                    return False, "MIDDAY_TRAP_FILTER: Midday volume compression (11:30-12:45). New entries blocked."
+                # Check continuous futures volume instead of spot index volume (which is 0 on index feeds)
+                check_vol = futures_volume if futures_volume > 0.0 else spot_volume
+                if 0.0 < check_vol < self.config.midday_min_volume:
+                    return False, f"MIDDAY_TRAP_FILTER: Midday volume compression ({check_vol:.0f} < {self.config.midday_min_volume:.0f}). New entries blocked."
 
         # Tuesday Expiry Cutoff (13:00)
         if self.config.enable_tuesday_cutoff and current_time.weekday() == 1:

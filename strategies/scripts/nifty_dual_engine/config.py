@@ -189,9 +189,25 @@ class EngineConfig:
     # Module 13: Option Market Depth (L2 Order Book) Microstructure Engine
     # --------------------------------------------------------------------------
     enable_option_depth_gate: bool = True        # Validate L2 market depth before order entry
-    zone_buffer_pts: float = 10.0                # Institutional Fortress Zone entry buffer (+/- 10 pts)
-    max_allowed_spread_pts: float = 0.80         # Maximum bid-ask spread allowed (e.g. 0.80 pts)
+    zone_buffer_pts: float = 10.0                # Baseline fallback entry buffer (+/- 10 pts)
+    enable_dynamic_zone_buffer: bool = True      # Scales zone buffer as max(min_zone_buffer_pts, ATR_1m * mult)
+    min_zone_buffer_pts: float = 8.0             # Floor for dynamic zone buffer
+    atr_zone_buffer_mult: float = 0.60           # 60% of 1m Spot ATR
+    max_allowed_spread_pts: float = 0.80         # Baseline bid-ask spread ceiling (pts)
+    enable_dynamic_spread_ceiling: bool = True   # Scales spread ceiling as max(0.80, LTP * 0.006)
+    spread_pct_ceiling: float = 0.006            # 0.6% of Option LTP
     min_option_depth_imbalance: float = 0.12     # Min depth imbalance (+12% for CE buy, -12% for PE buy)
     min_top2_ask_liquidity_ratio: float = 1.2    # Top 2 ask levels must have >= 1.2x order lot quantity
     max_tolerated_slippage_pts: float = 0.60     # Maximum estimated slippage allowed
+
+    # --------------------------------------------------------------------------
+    # Module 14: Dynamic Market Structure & Anchor Polarity Management
+    # --------------------------------------------------------------------------
+    enable_dynamic_atm_threshold: bool = True    # Scales ATM vs OTM-1 threshold based on DTE and IV
+    min_atm_threshold_floor: float = 75.0        # Floor for ATM premium threshold
+    anchor_max_age_mins: int = 90                # Prune anchors older than 90 mins if breached
+    enable_polarity_inversion: bool = True       # Inverts broken support to resistance and vice-versa
+    polarity_break_threshold_pts: float = 20.0   # Penetration distance required to flip anchor polarity
+    enable_unified_consensus_gate: bool = True   # Single-Pass Institutional Consensus Gatekeeper (>= 60%)
+    consensus_qualification_threshold: float = 0.60 # Minimum 60% consensus to qualify trade entry
 
