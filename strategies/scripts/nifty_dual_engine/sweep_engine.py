@@ -12,7 +12,7 @@ Governs:
   5. Structural SL calculation clamped between 4.5 pts floor and 16.0 pts ceiling.
 """
 
-from typing import Dict, Any, List, Optional
+from typing import Dict, Any, List, Optional, Tuple
 from datetime import datetime
 try:
     from .models import PastAnchor, InstitutionalAnchorSnapshot, RetestSnapshotEvaluation
@@ -87,50 +87,59 @@ class RetestSweepEngine:
         pivot_spot_range = max(center["high"] - center["low"], right["high"] - right["low"], 5.0)
         max_opt_swing = max(8.0, pivot_spot_range * 0.65)
 
-        # Extract contemporaneous option data for pivot_strike from chain
-        target_opt_data = {}
+        # Extract contemporaneous option data for pivot_strike from chain (both CE and PE)
+        ce_data = {}
+        pe_data = {}
         for item in option_chain:
             if float(item.get("strike", 0.0)) == pivot_strike:
-                target_opt_data = item.get(target_opt_type.lower(), {}) or {}
+                ce_data = item.get("ce", {}) or {}
+                pe_data = item.get("pe", {}) or {}
                 break
 
-        opt_ltp = float(target_opt_data.get("ltp", 100.0))
-        raw_high = float(target_opt_data.get("high", opt_ltp))
-        raw_low = float(target_opt_data.get("low", opt_ltp))
-        opt_oi = float(target_opt_data.get("oi", 0.0))
+        ce_ltp = float(ce_data.get("ltp", 100.0))
+        pe_ltp = float(pe_data.get("ltp", 100.0))
+        ce_oi = float(ce_data.get("oi", 0.0))
+        pe_oi = float(pe_data.get("oi", 0.0))
 
-        # Time-Anchored Option High/Low Resolution:
-        # Step A: Attempt exact historical candle resolution for center["timestamp"]
-        resolved_bar = None
+        # Time-Anchored Option High/Low Resolution for both CE and PE:
+        ce_bar = None
+        pe_bar = None
         if option_bar_resolver:
             try:
-                resolved_bar = option_bar_resolver(
-                    strike=pivot_strike,
-                    option_type=target_opt_type,
-                    pivot_time=center["timestamp"]
-                )
+                ce_bar = option_bar_resolver(strike=pivot_strike, option_type="CE", pivot_time=center["timestamp"])
+                pe_bar = option_bar_resolver(strike=pivot_strike, option_type="PE", pivot_time=center["timestamp"])
             except Exception:
-                resolved_bar = None
+                pass
 
-        pricing_source = "CONTEMPORANEOUS_CLAMPED"
-        if resolved_bar and float(resolved_bar.get("high", 0.0)) > 0.0:
-            p_past_high = float(resolved_bar["high"])
-            p_past_low = float(resolved_bar.get("low", opt_ltp))
-            pricing_source = "HISTORICAL_1M_CANDLE"
+        if ce_bar and float(ce_bar.get("high", 0.0)) > 0.0:
+            ce_past_high = float(ce_bar["high"])
+            ce_past_low = float(ce_bar.get("low", ce_ltp))
         else:
-            # Step B: Contemporaneous Pricing & Delta Estimation Fallback
-            # Prevent broker cumulative day-high (e.g. 337.80) from corrupting the anchor!
-            if raw_high <= (opt_ltp + max_opt_swing) and raw_high >= opt_ltp:
-                p_past_high = raw_high
-            else:
-                # raw_high is the broker cumulative day-high from morning.
-                # Anchor to the option's contemporaneous value during the 3m pivot window.
-                p_past_high = round(opt_ltp + max(2.5, min(max_opt_swing, pivot_spot_range * 0.50)), 2)
+            raw_ce_h = float(ce_data.get("high", ce_ltp))
+            ce_past_high = raw_ce_h if (ce_ltp <= raw_ce_h <= ce_ltp + max_opt_swing) else round(ce_ltp + max(2.5, min(max_opt_swing, pivot_spot_range * 0.50)), 2)
+            raw_ce_l = float(ce_data.get("low", ce_ltp))
+            ce_past_low = raw_ce_l if (ce_ltp - max_opt_swing <= raw_ce_l <= ce_ltp and raw_ce_l > 0.0) else max(2.0, round(ce_ltp - max(2.5, min(max_opt_swing, pivot_spot_range * 0.50)), 2))
 
-            if raw_low >= (opt_ltp - max_opt_swing) and raw_low <= opt_ltp and raw_low > 0.0:
-                p_past_low = raw_low
-            else:
-                p_past_low = max(2.0, round(opt_ltp - max(2.5, min(max_opt_swing, pivot_spot_range * 0.50)), 2))
+        if pe_bar and float(pe_bar.get("high", 0.0)) > 0.0:
+            pe_past_high = float(pe_bar["high"])
+            pe_past_low = float(pe_bar.get("low", pe_ltp))
+        else:
+            raw_pe_h = float(pe_data.get("high", pe_ltp))
+            pe_past_high = raw_pe_h if (pe_ltp <= raw_pe_h <= pe_ltp + max_opt_swing) else round(pe_ltp + max(2.5, min(max_opt_swing, pivot_spot_range * 0.50)), 2)
+            raw_pe_l = float(pe_data.get("low", pe_ltp))
+            pe_past_low = raw_pe_l if (pe_ltp - max_opt_swing <= raw_pe_l <= pe_ltp and raw_pe_l > 0.0) else max(2.0, round(pe_ltp - max(2.5, min(max_opt_swing, pivot_spot_range * 0.50)), 2))
+
+        pricing_source = "HISTORICAL_1M_CANDLE" if ((zone_type == "SUPPORT" and ce_bar) or (zone_type == "RESISTANCE" and pe_bar)) else "CONTEMPORANEOUS_CLAMPED"
+        if zone_type == "SUPPORT":
+            p_past_high = ce_past_high
+            p_past_low = ce_past_low
+            opt_ltp = ce_ltp
+            opt_oi = ce_oi
+        else:
+            p_past_high = pe_past_high
+            p_past_low = pe_past_low
+            opt_ltp = pe_ltp
+            opt_oi = pe_oi
 
         # Deduplication & Anchor Proximity Pruning:
         # Prevent accumulating 30+ duplicate anchors at the same strike and zone during choppy consolidation.
@@ -146,8 +155,6 @@ class RetestSweepEngine:
         snapshot = None
         if self.gex_dex_engine and option_chain:
             try:
-                pe_bar = option_bar_resolver(strike=pivot_strike, option_type="PE", pivot_time=center["timestamp"]) if option_bar_resolver else None
-                ce_bar = option_bar_resolver(strike=pivot_strike, option_type="CE", pivot_time=center["timestamp"]) if option_bar_resolver else None
                 snapshot = self.gex_dex_engine.capture_anchor_snapshot(
                     timestamp=center["timestamp"],
                     spot_price=s_past,
@@ -171,6 +178,10 @@ class RetestSweepEngine:
             a.opt_ltp_at_pivot = opt_ltp
             a.pricing_source = pricing_source
             a.is_refined = True
+            a.ce_past_high = ce_past_high
+            a.ce_past_low = ce_past_low
+            a.pe_past_high = pe_past_high
+            a.pe_past_low = pe_past_low
             if snapshot:
                 a.snapshot = snapshot
             return a
@@ -189,7 +200,11 @@ class RetestSweepEngine:
             opt_ltp_at_pivot=opt_ltp,
             pricing_source=pricing_source,
             is_refined=False,
-            snapshot=snapshot
+            snapshot=snapshot,
+            ce_past_high=ce_past_high,
+            ce_past_low=ce_past_low,
+            pe_past_high=pe_past_high,
+            pe_past_low=pe_past_low
         )
         self.anchors[anchor_key] = anchor
         return anchor
@@ -352,48 +367,295 @@ class RetestSweepEngine:
         self,
         spot_price: float,
         current_time: datetime,
-        break_threshold_pts: float = 20.0
-    ) -> List[Dict[str, Any]]:
+        break_threshold_pts: float = 20.0,
+        option_chain: Optional[List[Dict[str, Any]]] = None,
+        data_feed: Optional[Any] = None,
+        option_depth_engine: Optional[Any] = None,
+        futures_engine: Optional[Any] = None,
+        weekly_expiry: Optional[str] = None
+    ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
         """
-        Detects Role Reversal (Polarity Inversion):
-          - Support broken downwards by >= 20 pts flips into Inverted Resistance.
-          - Resistance broken upwards by >= 20 pts flips into Inverted Support.
-        Returns list of inverted anchor events.
+        Option-First Truth Polarity Inversion & Institutional Absorption Engine.
+        Foundational Strategy Principle: Option price action and market depth are the FIRST TRUTH over Spot price.
+
+        Breakout vs Absorption Decision Pipeline:
+          1. Spot Breach Alone Is NOT a Break:
+             If Spot breaks Support/Resistance but the breakout option (PE for Support, CE for Resistance)
+             does NOT trade at or above its past high, Support/Resistance is NOT broken. Writers are waiting
+             at the past high to absorb retail panic buyers.
+          2. Two-Candle Breakout vs Seller Absorption Retest:
+             When the breakout option pierces past high (Candle 1), it is flagged.
+             On Candle 2, if the option fails to hold and trades back into the past range/below past high:
+             -> SELLER ABSORPTION CONFIRMED! Reversal setup triggered, polarity inversion vetoed!
+          3. Consolidation Near Past High with New High Failure:
+             If the breakout option coils near past high for >= 2 bars and fails to make higher highs,
+             with Futures confirming absorption (BULLISH_ABSORPTION at Support, BEARISH_ABSORPTION at Resistance):
+             -> MASSIVE REVERSAL SETUP DETECTED!
+          4. L2 Market Depth Order Book Verification:
+             If live depth shows heavy ask stacking/absorption, polarity inversion is vetoed.
+             Only if Candle 2 holds above past high, order book shows genuine buying without absorption,
+             and spot is broken does the anchor flip polarity.
+
+        Returns:
+          Tuple[inversions, absorption_reversals]
         """
-        inversions = []
+        inversions: List[Dict[str, Any]] = []
+        absorption_reversals: List[Dict[str, Any]] = []
+
+        enable_opt_check = getattr(self.config, "enable_option_confirmed_polarity", True)
+        break_margin = getattr(self.config, "polarity_option_break_margin_pts", 1.0)
+        max_consolidation = getattr(self.config, "max_consolidation_bars_for_absorption", 2)
+        clean_exp = str(weekly_expiry).replace("-", "").upper() if weekly_expiry else ""
+
         for key, anchor in self.anchors.items():
             if not anchor.active:
                 continue
 
-            # Support broken decisively to the downside -> Inverted Resistance (Sell zone)
+            # 1. Evaluate Spot Proximity & Penetration
+            spot_break = False
             if anchor.zone_type == "SUPPORT" and spot_price < (anchor.s_past - break_threshold_pts):
-                anchor.original_zone_type = "SUPPORT"
-                anchor.zone_type = "RESISTANCE"
-                anchor.is_inverted = True
-                anchor.tier = "INVERTED_S_R"
-                anchor.strike = round(anchor.s_past / self.config.strike_step) * self.config.strike_step
-                inversions.append({
-                    "anchor_key": key,
-                    "old_type": "SUPPORT",
-                    "new_type": "RESISTANCE",
-                    "level": anchor.s_past,
-                    "spot": spot_price
-                })
-
-            # Resistance broken decisively to the upside -> Inverted Support (Buy zone)
+                spot_break = True
             elif anchor.zone_type == "RESISTANCE" and spot_price > (anchor.s_past + break_threshold_pts):
-                anchor.original_zone_type = "RESISTANCE"
-                anchor.zone_type = "SUPPORT"
+                spot_break = True
+
+            # If spot hasn't even approached penetration zone (within 20 pts), skip
+            spot_testing = (anchor.zone_type == "SUPPORT" and (anchor.s_past - break_threshold_pts - 10.0) <= spot_price <= anchor.s_past) or \
+                           (anchor.zone_type == "RESISTANCE" and anchor.s_past <= spot_price <= (anchor.s_past + break_threshold_pts + 10.0))
+            if not spot_break and not spot_testing:
+                continue
+
+            # Fallback to spot-only break if option confirmation is explicitly disabled or no option data exists
+            if not enable_opt_check or (option_chain is None and data_feed is None):
+                if spot_break:
+                    anchor.original_zone_type = anchor.zone_type
+                    new_type = "RESISTANCE" if anchor.zone_type == "SUPPORT" else "SUPPORT"
+                    anchor.zone_type = new_type
+                    anchor.is_inverted = True
+                    anchor.tier = "INVERTED_S_R"
+                    anchor.strike = round(anchor.s_past / self.config.strike_step) * self.config.strike_step
+                    inversions.append({
+                        "anchor_key": key,
+                        "old_type": anchor.original_zone_type,
+                        "new_type": new_type,
+                        "level": anchor.s_past,
+                        "spot": spot_price
+                    })
+                continue
+
+            # ------------------------------------------------------------------
+            # Option-First Truth: Identify Breakout Defense Option
+            # At Support: Adverse breakout option is PE (Put Writers Defend)
+            # At Resistance: Adverse breakout option is CE (Call Writers Defend)
+            # ------------------------------------------------------------------
+            breakout_opt_type = "PE" if anchor.zone_type == "SUPPORT" else "CE"
+            reversal_opt_type = "CE" if anchor.zone_type == "SUPPORT" else "PE"
+            reversal_direction = "BUY_CALL" if anchor.zone_type == "SUPPORT" else "BUY_PUT"
+
+            if anchor.zone_type == "SUPPORT":
+                h_break_past = anchor.pe_past_high if anchor.pe_past_high > 0.0 else (
+                    anchor.snapshot.pe_high if (anchor.snapshot and anchor.snapshot.pe_high > 0.0) else anchor.p_past_high
+                )
+            else:
+                h_break_past = anchor.ce_past_high if anchor.ce_past_high > 0.0 else (
+                    anchor.snapshot.ce_high if (anchor.snapshot and anchor.snapshot.ce_high > 0.0) else anchor.p_past_high
+                )
+
+            opt_symbol = f"NIFTY{clean_exp}{int(anchor.strike)}{breakout_opt_type}" if clean_exp else f"NIFTY_{int(anchor.strike)}{breakout_opt_type}"
+
+            # Query real-time quote and L2 depth for breakout defense option
+            opt_ltp = 0.0
+            depth_q = None
+            if data_feed:
+                try:
+                    depth_q = data_feed.get_option_depth_quote(opt_symbol)
+                    opt_ltp = float(depth_q.get("ltp", 0.0))
+                except Exception:
+                    pass
+
+            if opt_ltp <= 0.0 and option_chain:
+                for item in option_chain:
+                    if float(item.get("strike", 0.0)) == anchor.strike:
+                        c_sub = item.get(breakout_opt_type.lower(), {}) or {}
+                        opt_ltp = float(c_sub.get("ltp", 0.0))
+                        depth_q = {"ltp": opt_ltp, "depth": c_sub.get("depth")}
+                        break
+
+            if opt_ltp <= 0.0:
+                continue
+
+            # ------------------------------------------------------------------
+            # Phase A: If in BREAKOUT_CANDLE_1, evaluate Candle 2 Follow-Through vs Absorption
+            # ------------------------------------------------------------------
+            if anchor.breakout_stage == "BREAKOUT_CANDLE_1":
+                # If Candle 2 drops back below past high or collapses into old range -> Seller Absorption Confirmed!
+                if opt_ltp <= h_break_past or opt_ltp < (anchor.breakout_candle_1_high - 2.5):
+                    anchor.breakout_stage = "ABSORPTION_REVERSAL"
+                    anchor.is_absorption_reversal_active = True
+                    anchor.absorption_reversal_reason = (
+                        f"Breakout failed: {opt_symbol} pierced past high {h_break_past:.1f} to {anchor.breakout_candle_1_high:.1f} "
+                        f"in Candle 1, but Candle 2 collapsed to {opt_ltp:.1f} (Seller Absorption Confirmed)."
+                    )
+                    absorption_reversals.append({
+                        "anchor_key": key,
+                        "zone_type": anchor.zone_type,
+                        "reversal_target_type": reversal_opt_type,
+                        "reversal_direction": reversal_direction,
+                        "level": anchor.s_past,
+                        "spot": spot_price,
+                        "option_symbol": opt_symbol,
+                        "option_ltp": opt_ltp,
+                        "past_high": h_break_past,
+                        "reason": anchor.absorption_reversal_reason
+                    })
+                    continue  # Polarity inversion vetoed!
+
+                # Check if Candle 2 stalls near past high without expanding to a new high
+                if opt_ltp <= anchor.breakout_candle_1_high:
+                    anchor.consolidation_bar_count += 1
+                else:
+                    anchor.breakout_new_high = opt_ltp
+                    anchor.consolidation_bar_count = 0
+
+                # Check Futures order flow confirmation during Candle 2
+                fut_confirms_reversal = False
+                fut_flag = "NONE"
+                fut_regime = "NEUTRAL"
+                if futures_engine and futures_engine.futures_history:
+                    last_fut = futures_engine.futures_history[-1]
+                    fut_flag = last_fut.get("absorption_flag", "NONE")
+                    fut_regime = last_fut.get("regime", "NEUTRAL")
+                    if anchor.zone_type == "SUPPORT":
+                        fut_confirms_reversal = (fut_flag == "BULLISH_ABSORPTION" or fut_regime in ("SHORT_COVERING", "LONG_BUILDUP"))
+                    else:
+                        fut_confirms_reversal = (fut_flag == "BEARISH_ABSORPTION" or fut_regime in ("LONG_UNWINDING", "SHORT_BUILDUP"))
+
+                if fut_confirms_reversal or anchor.consolidation_bar_count >= max_consolidation:
+                    anchor.breakout_stage = "ABSORPTION_REVERSAL"
+                    anchor.is_absorption_reversal_active = True
+                    anchor.absorption_reversal_reason = (
+                        f"Candle 2 coiling failure: {opt_symbol} failed to expand above Candle 1 high {anchor.breakout_candle_1_high:.1f} "
+                        f"(LTP={opt_ltp:.1f}). Futures: {fut_regime} ({fut_flag}). Reversal primed."
+                    )
+                    absorption_reversals.append({
+                        "anchor_key": key,
+                        "zone_type": anchor.zone_type,
+                        "reversal_target_type": reversal_opt_type,
+                        "reversal_direction": reversal_direction,
+                        "level": anchor.s_past,
+                        "spot": spot_price,
+                        "option_symbol": opt_symbol,
+                        "option_ltp": opt_ltp,
+                        "past_high": h_break_past,
+                        "reason": anchor.absorption_reversal_reason
+                    })
+                    continue
+
+                # Candle 2 held above past high -> Check L2 Order Book Depth
+                if option_depth_engine and depth_q:
+                    profile = option_depth_engine.evaluate_depth(depth_q, required_contracts=65, option_type=breakout_opt_type)
+                    if profile.verdict == "INSTITUTIONAL_ABSORPTION_CONFIRMED" or profile.depth_imbalance < -0.15:
+                        anchor.breakout_stage = "ABSORPTION_REVERSAL"
+                        anchor.is_absorption_reversal_active = True
+                        anchor.absorption_reversal_reason = (
+                            f"L2 Order Book shows institutional writer absorption on {opt_symbol}: "
+                            f"Imbalance={profile.depth_imbalance:+.1%}, Verdict={profile.verdict}. Inversion blocked."
+                        )
+                        absorption_reversals.append({
+                            "anchor_key": key,
+                            "zone_type": anchor.zone_type,
+                            "reversal_target_type": reversal_opt_type,
+                            "reversal_direction": reversal_direction,
+                            "level": anchor.s_past,
+                            "spot": spot_price,
+                            "option_symbol": opt_symbol,
+                            "option_ltp": opt_ltp,
+                            "past_high": h_break_past,
+                            "reason": anchor.absorption_reversal_reason
+                        })
+                        continue
+
+                # Candle 2 Held & No L2 Absorption -> True Breakout Confirmed!
+                anchor.original_zone_type = anchor.zone_type
+                new_type = "RESISTANCE" if anchor.zone_type == "SUPPORT" else "SUPPORT"
+                anchor.zone_type = new_type
                 anchor.is_inverted = True
                 anchor.tier = "INVERTED_S_R"
+                anchor.breakout_stage = "CONFIRMED_BREAKOUT"
                 anchor.strike = round(anchor.s_past / self.config.strike_step) * self.config.strike_step
                 inversions.append({
                     "anchor_key": key,
-                    "old_type": "RESISTANCE",
-                    "new_type": "SUPPORT",
+                    "old_type": anchor.original_zone_type,
+                    "new_type": new_type,
                     "level": anchor.s_past,
-                    "spot": spot_price
+                    "spot": spot_price,
+                    "breakout_option": opt_symbol,
+                    "option_ltp": opt_ltp,
+                    "past_high": h_break_past
                 })
+                continue
 
-        return inversions
+            # ------------------------------------------------------------------
+            # Phase B: Fresh Breakout Initiation or Coiling Exhaustion
+            # ------------------------------------------------------------------
+            # 1. Core Truth 1: Option Price Below Past High -> Breakdown Is False
+            if opt_ltp < (h_break_past - 2.0):
+                continue
+
+            # 2. Core Truth 2: Coiling Near Past High with Failure to Make New High
+            is_near_past_high = abs(opt_ltp - h_break_past) <= 4.0 or (h_break_past <= opt_ltp <= h_break_past + 6.0)
+            if is_near_past_high:
+                if anchor.breakout_new_high <= 0.0:
+                    anchor.breakout_new_high = max(opt_ltp, h_break_past)
+                    anchor.consolidation_bar_count = 1
+                elif opt_ltp > anchor.breakout_new_high:
+                    anchor.breakout_new_high = opt_ltp
+                    anchor.consolidation_bar_count = 0  # Reset on higher high expansion
+                else:
+                    anchor.consolidation_bar_count += 1
+
+                # Check Futures order flow confirmation
+                fut_confirms_reversal = False
+                fut_flag = "NONE"
+                fut_regime = "NEUTRAL"
+                if futures_engine and futures_engine.futures_history:
+                    last_fut = futures_engine.futures_history[-1]
+                    fut_flag = last_fut.get("absorption_flag", "NONE")
+                    fut_regime = last_fut.get("regime", "NEUTRAL")
+                    if anchor.zone_type == "SUPPORT":
+                        fut_confirms_reversal = (fut_flag == "BULLISH_ABSORPTION" or fut_regime in ("SHORT_COVERING", "LONG_BUILDUP", "NEUTRAL"))
+                    else:
+                        fut_confirms_reversal = (fut_flag == "BEARISH_ABSORPTION" or fut_regime in ("LONG_UNWINDING", "SHORT_BUILDUP", "NEUTRAL"))
+
+                if anchor.consolidation_bar_count >= max_consolidation and fut_confirms_reversal:
+                    anchor.breakout_stage = "ABSORPTION_REVERSAL"
+                    anchor.is_absorption_reversal_active = True
+                    anchor.absorption_reversal_reason = (
+                        f"Option coiling exhaustion: {opt_symbol} consolidated near past high {h_break_past:.1f} "
+                        f"for {anchor.consolidation_bar_count} bars without breaking new high {anchor.breakout_new_high:.1f}. "
+                        f"Futures: {fut_regime} (AbsorptionFlag={fut_flag})."
+                    )
+                    absorption_reversals.append({
+                        "anchor_key": key,
+                        "zone_type": anchor.zone_type,
+                        "reversal_target_type": reversal_opt_type,
+                        "reversal_direction": reversal_direction,
+                        "level": anchor.s_past,
+                        "spot": spot_price,
+                        "option_symbol": opt_symbol,
+                        "option_ltp": opt_ltp,
+                        "past_high": h_break_past,
+                        "reason": anchor.absorption_reversal_reason
+                    })
+                    continue  # Polarity inversion vetoed!
+
+            # 3. Core Truth 3: Candle 1 Breakout Initiation
+            if opt_ltp >= (h_break_past + break_margin):
+                anchor.breakout_stage = "BREAKOUT_CANDLE_1"
+                anchor.breakout_candle_1_high = opt_ltp
+                anchor.breakout_candle_1_time = current_time
+                anchor.breakout_new_high = opt_ltp
+                anchor.consolidation_bar_count = 0
+                continue
+
+        return inversions, absorption_reversals
 

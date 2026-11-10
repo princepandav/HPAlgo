@@ -186,14 +186,14 @@ def test_polarity_inversion_and_pruning():
     sweep_engine.anchors["ANCHOR_SUPPORT_24500"] = anchor_supp
 
     # Spot decisively breaks Support downwards by 25 pts (Spot = 24475 < 24500 - 20)
-    inversions = sweep_engine.evaluate_polarity_inversion(spot_price=24475.0, current_time=t_start + timedelta(minutes=15))
+    inversions, absorption_reversals = sweep_engine.evaluate_polarity_inversion(spot_price=24475.0, current_time=t_start + timedelta(minutes=15))
     assert len(inversions) == 1, "Expected 1 polarity inversion event!"
     inv = inversions[0]
     assert inv["old_type"] == "SUPPORT"
     assert inv["new_type"] == "RESISTANCE"
     assert anchor_supp.zone_type == "RESISTANCE"
     assert anchor_supp.is_inverted is True
-    print(f"  [PASS] 6A: Role Reversal detected! Support at {inv['level']} flipped to {inv['new_type']} when Spot={inv['spot']}.")
+    print(f"  [PASS] 6A: Fallback Role Reversal detected! Support at {inv['level']} flipped to {inv['new_type']} when Spot={inv['spot']}.")
 
     # Fast forward 95 minutes -> Test Stale Anchor Pruning
     t_stale = t_start + timedelta(minutes=95)
@@ -230,6 +230,213 @@ def test_unified_single_pass_consensus():
     print(f"  [PASS] 7B: Physical structural limit vetoed Call buy below Zero Gamma Flip.")
 
 
+def test_option_first_polarity_and_absorption():
+    print("\n--- TEST 8: Option-First Truth Polarity Inversion & Institutional Absorption ---")
+    cfg = EngineConfig(
+        strike_step=50.0,
+        enable_polarity_inversion=True,
+        polarity_break_threshold_pts=20.0,
+        enable_option_confirmed_polarity=True,
+        polarity_option_break_margin_pts=1.0,
+        max_consolidation_bars_for_absorption=2
+    )
+    sweep_engine = RetestSweepEngine(config=cfg)
+    t_start = datetime(2026, 11, 3, 10, 0)
+
+    # -------------------------------------------------------------------------
+    # Scenario 8A: Spot breaks below Support (-25 pts), BUT Put Option is below past high (First Truth)
+    # -------------------------------------------------------------------------
+    anchor_a = PastAnchor(
+        strike=24500.0,
+        zone_type="SUPPORT",
+        tier="TIER_1_FORTRESS",
+        s_past=24500.0,
+        p_past_high=150.0,
+        p_past_low=130.0,
+        t_past=t_start,
+        pe_past_high=150.0,  # Reference Past High for Put Option
+        pe_past_low=130.0,
+        active=True
+    )
+    sweep_engine.anchors.clear()
+    sweep_engine.anchors["ANCHOR_8A"] = anchor_a
+
+    chain_below = [{
+        "strike": 24500.0,
+        "pe": {"ltp": 138.0, "high": 142.0, "low": 135.0, "oi": 250000.0},
+        "ce": {"ltp": 80.0, "high": 90.0, "low": 75.0, "oi": 150000.0}
+    }]
+
+    # Spot = 24475 (25 pts below 24500 support), but PE LTP = 138.0 < 150.0 past high
+    invs, revs = sweep_engine.evaluate_polarity_inversion(
+        spot_price=24475.0,
+        current_time=t_start + timedelta(minutes=3),
+        break_threshold_pts=20.0,
+        option_chain=chain_below
+    )
+    assert len(invs) == 0, "Polarity inversion must be VETOED when breakout option is below past high!"
+    assert anchor_a.zone_type == "SUPPORT", "Support must remain un-inverted!"
+    print("  [PASS] 8A: Spot broke by 25 pts, but Put LTP (138.0 < 150.0 past high) correctly vetoed polarity inversion.")
+
+    # -------------------------------------------------------------------------
+    # Scenario 8B: Two-Candle Breakout & Retest Failure -> Seller Absorption Confirmed!
+    # -------------------------------------------------------------------------
+    anchor_b = PastAnchor(
+        strike=24500.0,
+        zone_type="SUPPORT",
+        tier="TIER_1_FORTRESS",
+        s_past=24500.0,
+        p_past_high=150.0,
+        p_past_low=130.0,
+        t_past=t_start,
+        pe_past_high=150.0,
+        pe_past_low=130.0,
+        active=True
+    )
+    sweep_engine.anchors.clear()
+    sweep_engine.anchors["ANCHOR_8B"] = anchor_b
+
+    # Candle 1: Put option pierces past high to 154.0 (Breakout Candle 1)
+    chain_c1 = [{
+        "strike": 24500.0,
+        "pe": {"ltp": 154.0, "high": 154.0, "low": 148.0, "oi": 250000.0},
+        "ce": {"ltp": 70.0, "high": 75.0, "low": 68.0, "oi": 150000.0}
+    }]
+    invs_c1, revs_c1 = sweep_engine.evaluate_polarity_inversion(
+        spot_price=24470.0,
+        current_time=t_start + timedelta(minutes=3),
+        break_threshold_pts=20.0,
+        option_chain=chain_c1
+    )
+    assert len(invs_c1) == 0, "Candle 1 breakout must await Candle 2 follow-through confirmation!"
+    assert anchor_b.breakout_stage == "BREAKOUT_CANDLE_1"
+    print("  [PASS] 8B-1: Candle 1 breakout to 154.0 flagged (BREAKOUT_CANDLE_1); awaiting Candle 2 confirmation.")
+
+    # Candle 2: Put option collapses back below 150 past high to 146.0 (Seller Absorption!)
+    chain_c2 = [{
+        "strike": 24500.0,
+        "pe": {"ltp": 146.0, "high": 151.0, "low": 145.0, "oi": 280000.0},
+        "ce": {"ltp": 78.0, "high": 80.0, "low": 69.0, "oi": 150000.0}
+    }]
+    invs_c2, revs_c2 = sweep_engine.evaluate_polarity_inversion(
+        spot_price=24472.0,
+        current_time=t_start + timedelta(minutes=6),
+        break_threshold_pts=20.0,
+        option_chain=chain_c2
+    )
+    assert len(invs_c2) == 0, "Polarity inversion must be blocked when Candle 2 collapses!"
+    assert len(revs_c2) == 1, "Expected Institutional Seller Absorption Reversal to be detected!"
+    assert anchor_b.is_absorption_reversal_active is True
+    assert anchor_b.zone_type == "SUPPORT", "Support remains intact because sellers absorbed the breakout!"
+    print(f"  [PASS] 8B-2: Candle 2 failed back to 146.0: SELLER ABSORPTION CONFIRMED! Reason: {revs_c2[0]['reason']}.")
+
+    # -------------------------------------------------------------------------
+    # Scenario 8C: Coiling Near Past High with New High Failure & Futures Bullish Absorption
+    # -------------------------------------------------------------------------
+    anchor_c = PastAnchor(
+        strike=24500.0,
+        zone_type="SUPPORT",
+        tier="TIER_1_FORTRESS",
+        s_past=24500.0,
+        p_past_high=150.0,
+        p_past_low=130.0,
+        t_past=t_start,
+        pe_past_high=150.0,
+        pe_past_low=130.0,
+        active=True
+    )
+    sweep_engine.anchors.clear()
+    sweep_engine.anchors["ANCHOR_8C"] = anchor_c
+
+    # Mock Futures Engine with Bullish Absorption
+    class MockFuturesEngine:
+        futures_history = [{
+            "regime": "SHORT_COVERING",
+            "absorption_flag": "BULLISH_ABSORPTION",
+            "delta_oi": 50000.0
+        }]
+
+    # Bar 1: Put trades near past high at 151.0 (creates new high 151.0)
+    chain_coil_1 = [{
+        "strike": 24500.0,
+        "pe": {"ltp": 151.0, "high": 151.0, "low": 149.0},
+        "ce": {"ltp": 75.0, "high": 78.0, "low": 74.0}
+    }]
+    sweep_engine.evaluate_polarity_inversion(
+        spot_price=24485.0,
+        current_time=t_start + timedelta(minutes=3),
+        option_chain=chain_coil_1,
+        futures_engine=MockFuturesEngine()
+    )
+
+    # Bar 2: Put fails to make a higher high, stalls at 150.5
+    chain_coil_2 = [{
+        "strike": 24500.0,
+        "pe": {"ltp": 150.5, "high": 150.8, "low": 149.5},
+        "ce": {"ltp": 76.0, "high": 78.0, "low": 75.0}
+    }]
+    invs_coil, revs_coil = sweep_engine.evaluate_polarity_inversion(
+        spot_price=24483.0,
+        current_time=t_start + timedelta(minutes=6),
+        option_chain=chain_coil_2,
+        futures_engine=MockFuturesEngine()
+    )
+    assert len(invs_coil) == 0
+    assert len(revs_coil) == 1, "Expected Massive Reversal Setup on option coiling exhaustion!"
+    assert revs_coil[0]["reversal_direction"] == "BUY_CALL"
+    print(f"  [PASS] 8C: Coiling near past high + Futures BULLISH_ABSORPTION triggered MASSIVE REVERSAL SETUP ({revs_coil[0]['reversal_direction']}).")
+
+    # -------------------------------------------------------------------------
+    # Scenario 8D: True Confirmed Polarity Inversion (Candle 2 Holds Above Past High)
+    # -------------------------------------------------------------------------
+    anchor_d = PastAnchor(
+        strike=24500.0,
+        zone_type="SUPPORT",
+        tier="TIER_1_FORTRESS",
+        s_past=24500.0,
+        p_past_high=150.0,
+        p_past_low=130.0,
+        t_past=t_start,
+        pe_past_high=150.0,
+        pe_past_low=130.0,
+        active=True
+    )
+    sweep_engine.anchors.clear()
+    sweep_engine.anchors["ANCHOR_8D"] = anchor_d
+
+    # Candle 1: Breaks past high to 153.0
+    chain_d1 = [{
+        "strike": 24500.0,
+        "pe": {"ltp": 153.0, "high": 153.0, "low": 148.0},
+        "ce": {"ltp": 70.0, "high": 72.0, "low": 68.0}
+    }]
+    sweep_engine.evaluate_polarity_inversion(
+        spot_price=24470.0,
+        current_time=t_start + timedelta(minutes=3),
+        break_threshold_pts=20.0,
+        option_chain=chain_d1
+    )
+
+    # Candle 2: Holds strong at 155.0 (expands higher, no absorption)
+    chain_d2 = [{
+        "strike": 24500.0,
+        "pe": {"ltp": 155.0, "high": 156.0, "low": 152.0},
+        "ce": {"ltp": 65.0, "high": 68.0, "low": 64.0}
+    }]
+    invs_d, revs_d = sweep_engine.evaluate_polarity_inversion(
+        spot_price=24465.0,
+        current_time=t_start + timedelta(minutes=6),
+        break_threshold_pts=20.0,
+        option_chain=chain_d2
+    )
+    assert len(invs_d) == 1, "Expected confirmed polarity inversion when Candle 2 holds above past high!"
+    assert invs_d[0]["old_type"] == "SUPPORT"
+    assert invs_d[0]["new_type"] == "RESISTANCE"
+    assert anchor_d.zone_type == "RESISTANCE"
+    assert anchor_d.is_inverted is True
+    print(f"  [PASS] 8D: True Breakout Confirmed! Candle 2 held at 155.0 > 150.0: Support flipped to RESISTANCE.")
+
+
 if __name__ == "__main__":
     print("=" * 80)
     print("RUNNING MODULE 14: ASYNC DECOUPLING & DYNAMIC QUANTITATIVE UPGRADES TEST")
@@ -242,7 +449,8 @@ if __name__ == "__main__":
     test_dynamic_atm_threshold()
     test_polarity_inversion_and_pruning()
     test_unified_single_pass_consensus()
+    test_option_first_polarity_and_absorption()
 
     print("\n" + "=" * 80)
-    print("ALL 7 MODULE 14 TESTS PASSED WITH 100% MATHEMATICAL & ALGORITHMIC PRECISION!")
+    print("ALL 8 MODULE 14 TESTS PASSED WITH 100% MATHEMATICAL & ALGORITHMIC PRECISION!")
     print("=" * 80)

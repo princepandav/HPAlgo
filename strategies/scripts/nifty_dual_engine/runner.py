@@ -343,21 +343,6 @@ class NiftyDualEngineRunner:
                 )
             logger.info("=" * 70)
 
-        # 2A. Prune Stale Anchors & Evaluate Polarity Inversion (Role Reversal)
-        pruned_count = self.sweep_engine.prune_stale_anchors(timestamp, max_age_mins=getattr(self.config, "anchor_max_age_mins", 90))
-        if pruned_count > 0:
-            logger.info(f"[*] Memory Hygiene: Pruned {pruned_count} stale/inactive anchor(s) from memory.")
-
-        if getattr(self.config, "enable_polarity_inversion", True):
-            inversions = self.sweep_engine.evaluate_polarity_inversion(
-                spot_close, timestamp, break_threshold_pts=getattr(self.config, "polarity_break_threshold_pts", 20.0)
-            )
-            for inv in inversions:
-                logger.info(
-                    f"[POLARITY INVERSION (ROLE REVERSAL)] Anchor at {inv['level']:.1f} flipped from "
-                    f"{inv['old_type']} to {inv['new_type']}! (Spot={inv['spot']:.1f})"
-                )
-
         # 3. Component 1: Futures Price-OI State & 10-Point Order Flow Footprint (Phase 3)
         fut_q = self.data_feed.get_futures_quote()
         fut_state = self.futures_engine.update(
@@ -371,6 +356,36 @@ class NiftyDualEngineRunner:
             ask_qty=fut_q.get("ask_qty", 0.0),
             depth=fut_q.get("depth")
         )
+
+        # 2A. Prune Stale Anchors & Evaluate Option-First Polarity Inversion & Absorption Reversals
+        pruned_count = self.sweep_engine.prune_stale_anchors(timestamp, max_age_mins=getattr(self.config, "anchor_max_age_mins", 90))
+        if pruned_count > 0:
+            logger.info(f"[*] Memory Hygiene: Pruned {pruned_count} stale/inactive anchor(s) from memory.")
+
+        if getattr(self.config, "enable_polarity_inversion", True):
+            inversions, absorption_reversals = self.sweep_engine.evaluate_polarity_inversion(
+                spot_price=spot_close,
+                current_time=timestamp,
+                break_threshold_pts=getattr(self.config, "polarity_break_threshold_pts", 20.0),
+                option_chain=chain,
+                data_feed=self.data_feed,
+                option_depth_engine=self.option_depth_engine,
+                futures_engine=self.futures_engine,
+                weekly_expiry=self.weekly_expiry
+            )
+            for inv in inversions:
+                logger.info(
+                    f"[POLARITY INVERSION (ROLE REVERSAL)] Anchor at {inv['level']:.1f} flipped from "
+                    f"{inv['old_type']} to {inv['new_type']}! (Spot={inv['spot']:.1f}, "
+                    f"Breakout Option={inv.get('breakout_option', 'N/A')}, LTP={inv.get('option_ltp', 0.0):.2f})"
+                )
+            for rev in absorption_reversals:
+                logger.info(
+                    f"[INSTITUTIONAL ABSORPTION REVERSAL DETECTED] {rev['zone_type']} at {rev['level']:.1f} | "
+                    f"Spot={rev['spot']:.1f} | Setup: {rev['reversal_direction']} ({rev['reversal_target_type']}) | "
+                    f"Breakout Option: {rev['option_symbol']} (LTP={rev['option_ltp']:.2f} vs PastHigh={rev['past_high']:.2f}) | "
+                    f"Reason: {rev['reason']}"
+                )
 
         # 4. Component 2: Consolidation Fuel Engine (Phase 4)
         fuel_box = self.fuel_engine.update(
@@ -781,8 +796,9 @@ class NiftyDualEngineRunner:
                 continue
             dist = spot_price - anchor.s_past
             if abs(dist) <= zone_buffer:
+                src_label = "ABSORPTION_REVERSAL" if anchor.is_absorption_reversal_active else "3M_ANCHOR"
                 candidate_zones.append({
-                    "source": "3M_ANCHOR",
+                    "source": src_label,
                     "zone_type": anchor.zone_type,  # "SUPPORT" or "RESISTANCE"
                     "level": anchor.s_past,
                     "dist": dist,
@@ -1010,12 +1026,15 @@ class NiftyDualEngineRunner:
             stop_loss_price = round(depth_profile.ltp - clamped_sl, 2)
             target_price = round(depth_profile.ltp + target_3r_pts, 2)
 
-            if use_consensus and consensus:
+            if anchor and anchor.is_absorption_reversal_active:
+                conviction_str = "HIGH_PROBABILITY"
+                retest_state_str = "INSTITUTIONAL_ABSORPTION_BURST"
+            elif use_consensus and consensus:
                 conviction_str = "HIGH_PROBABILITY" if (consensus.conviction_tier == "HIGH_CONVICTION" or depth_profile.verdict == "INSTITUTIONAL_ABSORPTION_CONFIRMED") else "NORMAL_PROBABILITY"
+                retest_state_str = "DIRECT_INSTITUTIONAL_ZONE_BURST"
             else:
                 conviction_str = "HIGH_PROBABILITY" if (p_conv >= 0.60 or depth_profile.verdict == "INSTITUTIONAL_ABSORPTION_CONFIRMED") else "NORMAL_PROBABILITY"
-
-            retest_state_str = "DIRECT_INSTITUTIONAL_ZONE_BURST"
+                retest_state_str = "DIRECT_INSTITUTIONAL_ZONE_BURST"
 
             self.trade_counter += 1
             directive_str = self.session_lifecycle.thesis.strategy_directive if self.session_lifecycle.thesis else "ACTIVE"

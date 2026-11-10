@@ -92,6 +92,18 @@ class PastAnchor:
     snapshot: Optional['InstitutionalAnchorSnapshot'] = None
     is_inverted: bool = False             # True if flipped from S->R or R->S (Role Reversal)
     original_zone_type: Optional[str] = None # Original zone type prior to polarity inversion
+    # Breakout & Absorption Tracking (Option-First Truth)
+    pe_past_high: float = 0.0
+    pe_past_low: float = 0.0
+    ce_past_high: float = 0.0
+    ce_past_low: float = 0.0
+    breakout_stage: str = "IDLE"           # "IDLE", "BREAKOUT_CANDLE_1", "CONFIRMED_BREAKOUT", "ABSORPTION_REVERSAL"
+    breakout_candle_1_high: float = 0.0
+    breakout_candle_1_time: Optional[datetime] = None
+    breakout_new_high: float = 0.0
+    consolidation_bar_count: int = 0
+    is_absorption_reversal_active: bool = False
+    absorption_reversal_reason: str = ""
 
 
 @dataclass

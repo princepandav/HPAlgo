@@ -211,3 +211,9 @@ class EngineConfig:
     enable_unified_consensus_gate: bool = True   # Single-Pass Institutional Consensus Gatekeeper (>= 60%)
     consensus_qualification_threshold: float = 0.60 # Minimum 60% consensus to qualify trade entry
 
+    # Module 14B: Option-First Polarity Inversion & Institutional Absorption Engine
+    enable_option_confirmed_polarity: bool = True     # Require option breakout & zero absorption for polarity inversion
+    polarity_option_break_margin_pts: float = 1.0     # Breakout option must exceed past high by >= 1.0 pt
+    max_consolidation_bars_for_absorption: int = 2    # Consolidating near past high for >= 2 bars signals absorption
+    enable_absorption_reversal_setups: bool = True     # Flag absorption failure at past high as a high-probability reversal setup
+
