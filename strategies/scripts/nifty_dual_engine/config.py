@@ -217,3 +217,16 @@ class EngineConfig:
     max_consolidation_bars_for_absorption: int = 2    # Consolidating near past high for >= 2 bars signals absorption
     enable_absorption_reversal_setups: bool = True     # Flag absorption failure at past high as a high-probability reversal setup
 
+    # --------------------------------------------------------------------------
+    # Module 15: Broker Rate Limiting & High-Performance Data Feed Caching
+    # --------------------------------------------------------------------------
+    enable_data_feed_caching: bool = True
+    spot_quote_cache_ttl_sec: float = 1.0       # Spot NIFTY quote cache TTL (seconds)
+    futures_quote_cache_ttl_sec: float = 1.0    # Futures quote cache TTL (seconds)
+    option_depth_cache_ttl_sec: float = 1.0     # Per-symbol option depth quote cache TTL (seconds)
+    option_chain_cache_ttl_sec: float = 3.0     # Multi-strike option chain cache TTL (seconds)
+    vix_cache_ttl_sec: float = 15.0             # India VIX cache TTL (seconds)
+    broker_quote_min_interval_sec: float = 1.05 # Minimum interval between outgoing broker quote requests (Dhan limit = 1.1s)
+    broker_rate_limit_backoff_sec: float = 2.5  # Temporary backoff window on 805 / rate limit error
+
+

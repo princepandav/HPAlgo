@@ -463,22 +463,24 @@ class RetestSweepEngine:
             opt_symbol = f"NIFTY{clean_exp}{int(anchor.strike)}{breakout_opt_type}" if clean_exp else f"NIFTY_{int(anchor.strike)}{breakout_opt_type}"
 
             # Query real-time quote and L2 depth for breakout defense option
+            # Priority 1: Check existing option_chain in memory first (zero network calls)
             opt_ltp = 0.0
             depth_q = None
-            if data_feed:
+            if option_chain:
+                for item in option_chain:
+                    if float(item.get("strike", 0.0)) == anchor.strike:
+                        c_sub = item.get(breakout_opt_type.lower(), {}) or {}
+                        opt_ltp = float(c_sub.get("ltp", 0.0))
+                        depth_q = {"ltp": opt_ltp, "depth": c_sub.get("depth", {})}
+                        break
+
+            # Priority 2: Query high-speed cached L2 depth quote if not in chain
+            if opt_ltp <= 0.0 and data_feed:
                 try:
                     depth_q = data_feed.get_option_depth_quote(opt_symbol)
                     opt_ltp = float(depth_q.get("ltp", 0.0))
                 except Exception:
                     pass
-
-            if opt_ltp <= 0.0 and option_chain:
-                for item in option_chain:
-                    if float(item.get("strike", 0.0)) == anchor.strike:
-                        c_sub = item.get(breakout_opt_type.lower(), {}) or {}
-                        opt_ltp = float(c_sub.get("ltp", 0.0))
-                        depth_q = {"ltp": opt_ltp, "depth": c_sub.get("depth")}
-                        break
 
             if opt_ltp <= 0.0:
                 continue

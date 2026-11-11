@@ -232,6 +232,7 @@ class NiftyDualEngineRunner:
         logger.info(f"[+] Base Opening Futures Locked: Price={base_fut_price}, OI={base_fut_oi}")
 
         # Execute 09:15 Overnight Inventory & Trap Scan
+        opening_chain = []
         try:
             spot_ltp, opening_chain = self.data_feed.get_option_chain(self.weekly_expiry, strike_count=15, with_greeks=True)
             open_spot = self.data_feed.get_day_open_price()
@@ -253,7 +254,10 @@ class NiftyDualEngineRunner:
                 hist_df = self.data_feed.get_spot_candles(interval="3m", days_back=1)
                 if not hist_df.empty and "close" in hist_df.columns:
                     logger.info(f"[*] Mid-Session Warmup: Scanning {len(hist_df)} historical 3m bars for morning anchors...")
-                    spot_ltp, chain = self.data_feed.get_option_chain(self.weekly_expiry, strike_count=10, with_greeks=True)
+                    if opening_chain:
+                        chain = opening_chain
+                    else:
+                        spot_ltp, chain = self.data_feed.get_option_chain(self.weekly_expiry, strike_count=10, with_greeks=True)
                     for _, row in hist_df.iterrows():
                         raw_t = row.get("timestamp") if "timestamp" in row else row.name
                         bar_t = pd.to_datetime(raw_t)
@@ -769,8 +773,11 @@ class NiftyDualEngineRunner:
         # Resolve futures volume to prevent false zero-volume midday lockouts on index spot
         fut_vol = futures_volume
         if fut_vol <= 0.0:
-            fut_q_quick = self.data_feed.get_futures_quote()
-            fut_vol = float(fut_q_quick.get("volume", 0.0))
+            if self.futures_engine.futures_history:
+                fut_vol = float(self.futures_engine.futures_history[-1].get("volume", 0.0))
+            if fut_vol <= 0.0:
+                fut_q_quick = self.data_feed.get_futures_quote()
+                fut_vol = float(fut_q_quick.get("volume", 0.0))
 
         # 1. Session & Portfolio Permissions Gate
         allowed, reason = self.risk_engine.is_session_trade_allowed(

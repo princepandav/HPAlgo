@@ -45,6 +45,7 @@ Strike Labels (different for CE and PE):
     - Strike ABOVE ATM: CE is OTM, PE is ITM
 """
 
+import copy
 from datetime import UTC, datetime
 from typing import Any
 
@@ -70,8 +71,12 @@ from services.option_symbol_service import (
 from services.quotes_service import get_multiquotes, get_quotes, import_broker_module
 from utils.constants import CRYPTO_EXCHANGES, INSTRUMENT_PERPFUT
 from utils.logging import get_logger
+from utils.thread_safe_cache import LockedTTLCache
 
 logger = get_logger(__name__)
+
+# In-memory cache for live option chains to prevent broker 805 rate limit storms (2.5s TTL)
+_OPTION_CHAIN_CACHE = LockedTTLCache(maxsize=32, ttl=2.5)
 
 
 def _reference_metadata(symbol: str, exchange: str) -> dict[str, str]:
@@ -431,6 +436,25 @@ def get_option_chain(
             # Use base symbol for index quotes (non-Delta)
             quote_symbol = base_symbol if embedded_expiry else underlying
 
+        # Step 2.5: Check in-memory LockedTTLCache (2.5s window) to shield broker quote endpoints from rapid-fire polling
+        cache_key = (
+            api_key,
+            base_symbol.upper(),
+            quote_exchange.upper(),
+            final_expiry,
+            strike_count,
+            with_quotes,
+            with_greeks,
+            interest_rate,
+        )
+        if with_quotes:
+            cached_resp = _OPTION_CHAIN_CACHE.get(cache_key)
+            if cached_resp is not None:
+                logger.info(
+                    f"Option chain cache hit for {base_symbol} {final_expiry} (strike_count={strike_count}). Serving without broker call."
+                )
+                return True, copy.deepcopy(cached_resp), 200
+
         # Step 3: Fetch underlying LTP
         logger.info(f"Fetching LTP for {quote_symbol} on {quote_exchange}")
         if exchange.upper() in CRYPTO_EXCHANGES:
@@ -728,25 +752,29 @@ def get_option_chain(
             forward_price = _forward_from_chain(chain, atm_strike, underlying_ltp)
             _attach_chain_greeks(chain, expiry_dt, forward_price, interest_rate)
 
+        response_payload = {
+            "status": "success",
+            "underlying": base_symbol,
+            **_reference_metadata(quote_symbol, quote_exchange),
+            "underlying_ltp": underlying_ltp,
+            "underlying_prev_close": underlying_prev_close,
+            "expiry_date": final_expiry,
+            "expiry_ts": expiry_ts,
+            # Lets a client correct for its own clock skew before computing
+            # time to expiry, which otherwise silently biases every Greek.
+            "server_ts": int(datetime.now(UTC).timestamp()),
+            "atm_strike": atm_strike,
+            "quotes_included": with_quotes,
+            "greeks_included": bool(with_quotes and with_greeks),
+            "forward_price": forward_price,
+            "chain": chain,
+        }
+        if with_quotes:
+            _OPTION_CHAIN_CACHE[cache_key] = response_payload
+
         return (
             True,
-            {
-                "status": "success",
-                "underlying": base_symbol,
-                **_reference_metadata(quote_symbol, quote_exchange),
-                "underlying_ltp": underlying_ltp,
-                "underlying_prev_close": underlying_prev_close,
-                "expiry_date": final_expiry,
-                "expiry_ts": expiry_ts,
-                # Lets a client correct for its own clock skew before computing
-                # time to expiry, which otherwise silently biases every Greek.
-                "server_ts": int(datetime.now(UTC).timestamp()),
-                "atm_strike": atm_strike,
-                "quotes_included": with_quotes,
-                "greeks_included": bool(with_quotes and with_greeks),
-                "forward_price": forward_price,
-                "chain": chain,
-            },
+            response_payload,
             200,
         )
 

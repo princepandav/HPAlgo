@@ -12,8 +12,10 @@ Synchronously ingests and aligns 4 real-time market data streams from HP Algo / 
 """
 
 import os
+import time
 import math
 import logging
+import threading
 from datetime import datetime, date, timedelta, time as dt_time
 from typing import Dict, Any, List, Optional, Tuple
 import pandas as pd
@@ -84,13 +86,67 @@ class DualEngineDataFeed:
         # High-Speed Spot and Option Depth Caching (Prevents stale fallback contamination)
         self.last_valid_spot: float = 0.0
         self.last_valid_spot_quote: Optional[Dict[str, Any]] = None
+        self._last_spot_fetch_time: float = 0.0
+
+        # Futures Quote Caching
+        self._last_valid_fut_quote: Optional[Dict[str, Any]] = None
+        self._last_fut_fetch_time: float = 0.0
+
+        # Option Depth Cache: clean_sym -> {"quote": quote, "fetched_at": time.time()}
         self.option_depth_cache: Dict[str, Dict[str, Any]] = {}
+
+        # Option Chain Slicing Cache: {"expiry": str, "underlying_ltp": float, "strike_count": int, "chain": list, "with_greeks": bool, "fetched_at": float}
+        self.cached_chain_data: Optional[Dict[str, Any]] = None
+
+        # India VIX Cache
+        self.cached_vix: float = 14.50
+        self._last_vix_fetch_time: float = 0.0
 
         # Official Previous Day Close and Day Open Session Caches (Ground Truth)
         self.cached_prev_day_close: float = 0.0
         self.cached_prev_day_close_date: Optional[Any] = None
         self.cached_day_open: float = 0.0
         self.cached_day_open_date: Optional[Any] = None
+
+        # Proactive Broker Rate Limiter & Backoff Tracker
+        self._last_broker_quote_time: float = 0.0
+        self._rate_limit_backoff_until: float = 0.0
+        self._limiter_lock = threading.Lock()
+
+    def _trigger_rate_limit_backoff(self, reason: str = ""):
+        """Enforces temporary backoff upon catching broker HTTP 429 / 805 rate limit."""
+        backoff_sec = getattr(self.config, "broker_rate_limit_backoff_sec", 2.5)
+        self._rate_limit_backoff_until = time.time() + backoff_sec
+        logger.warning(
+            f"[RateLimitBackoff] {reason}. Activating {backoff_sec:.1f}s backoff window. "
+            f"Serving cached market data to protect broker quota."
+        )
+
+    def _slice_option_chain(
+        self,
+        chain: List[Dict[str, Any]],
+        underlying_ltp: float,
+        target_strike_count: int
+    ) -> List[Dict[str, Any]]:
+        """
+        Slices a larger option chain around ATM to target_strike_count in memory.
+        Zero latency in-memory extraction (0ms roundtrip, 0 broker calls).
+        """
+        if not chain or target_strike_count <= 0:
+            return chain
+
+        sorted_chain = sorted(chain, key=lambda x: float(x.get("strike", 0.0)))
+        strikes = [float(x.get("strike", 0.0)) for x in sorted_chain]
+        if not strikes:
+            return chain
+
+        step = getattr(self.config, "strike_step", 50.0)
+        atm_strike = round(underlying_ltp / step) * step
+        closest_idx = min(range(len(strikes)), key=lambda i: abs(strikes[i] - atm_strike))
+
+        start_idx = max(0, closest_idx - target_strike_count)
+        end_idx = min(len(sorted_chain), closest_idx + target_strike_count + 1)
+        return [dict(x) for x in sorted_chain[start_idx:end_idx]]
 
     # --------------------------------------------------------------------------
     # 1. Active Expiry Discovery
@@ -199,48 +255,85 @@ class DualEngineDataFeed:
         Fetches the real-time LTP and day metrics for Spot NIFTY.
         Caches last valid spot to prevent false dummy drops (e.g. 24500 artifact).
         Accurately extracts prev_close and day open.
+        Employs TTL caching and quote rate limiting to prevent broker 805 rate limit errors.
         """
+        now_t = time.time()
         today = datetime.now().date()
+        ttl = getattr(self.config, "spot_quote_cache_ttl_sec", 1.0)
+
+        # 1. Fast Cache Hit: If cached quote is within TTL, return immediately without network overhead
+        if self.last_valid_spot_quote and (now_t - self._last_spot_fetch_time) < ttl:
+            cached = dict(self.last_valid_spot_quote)
+            cached["timestamp"] = datetime.now()
+            return cached
+
+        # 2. Broker Rate Limit Backoff Shield: If currently in backoff window, serve cached data
+        if now_t < self._rate_limit_backoff_until and self.last_valid_spot_quote:
+            cached = dict(self.last_valid_spot_quote)
+            cached["timestamp"] = datetime.now()
+            return cached
+
         if self.client:
+            with self._limiter_lock:
+                min_interval = getattr(self.config, "broker_quote_min_interval_sec", 1.05)
+                time_since_quote = now_t - self._last_broker_quote_time
+                if time_since_quote < min_interval:
+                    if self.last_valid_spot_quote:
+                        cached = dict(self.last_valid_spot_quote)
+                        cached["timestamp"] = datetime.now()
+                        return cached
+                    else:
+                        time.sleep(min_interval - time_since_quote)
+                self._last_broker_quote_time = time.time()
+
             try:
                 res = self.client.quotes(symbol=self.config.symbol, exchange="NSE_INDEX")
-                if isinstance(res, dict) and res.get("status") == "success":
-                    data = res.get("data", res)
-                    ltp = float(data.get("ltp", 0.0))
-                    if ltp > 0.0:
-                        open_p = float(data.get("open", ltp))
-                        high_p = float(data.get("high", ltp))
-                        low_p = float(data.get("low", ltp))
-                        ohlc = data.get("ohlc", {}) if isinstance(data.get("ohlc"), dict) else {}
-                        raw_prev = (
-                            data.get("prev_close")
-                            or data.get("previous_close")
-                            or ohlc.get("close")
-                            or data.get("close")
-                            or 0.0
-                        )
-                        prev_close = float(raw_prev) if raw_prev else 0.0
+                self._last_spot_fetch_time = time.time()
 
-                        quote = {
-                            "ltp": ltp,
-                            "open": open_p,
-                            "high": high_p,
-                            "low": low_p,
-                            "close": prev_close if prev_close > 0.0 else ltp,
-                            "prev_close": prev_close,
-                            "volume": float(data.get("volume", 0.0)),
-                            "timestamp": datetime.now()
-                        }
-                        self.last_valid_spot = ltp
-                        self.last_valid_spot_quote = quote
+                if isinstance(res, dict):
+                    # Check for rate limit failure
+                    if res.get("status") == "failed" or "805" in str(res):
+                        self._trigger_rate_limit_backoff("Spot quote rate limit hit (805)")
+                        if self.last_valid_spot_quote:
+                            return dict(self.last_valid_spot_quote)
 
-                        if prev_close > 1000.0 and abs(prev_close - ltp) > 0.01:
-                            self.cached_prev_day_close = prev_close
-                            self.cached_prev_day_close_date = today
-                        if open_p > 1000.0 and self.cached_day_open <= 0.0:
-                            self.cached_day_open = open_p
-                            self.cached_day_open_date = today
-                        return quote
+                    if res.get("status") == "success":
+                        data = res.get("data", res)
+                        ltp = float(data.get("ltp", 0.0))
+                        if ltp > 0.0:
+                            open_p = float(data.get("open", ltp))
+                            high_p = float(data.get("high", ltp))
+                            low_p = float(data.get("low", ltp))
+                            ohlc = data.get("ohlc", {}) if isinstance(data.get("ohlc"), dict) else {}
+                            raw_prev = (
+                                data.get("prev_close")
+                                or data.get("previous_close")
+                                or ohlc.get("close")
+                                or data.get("close")
+                                or 0.0
+                            )
+                            prev_close = float(raw_prev) if raw_prev else 0.0
+
+                            quote = {
+                                "ltp": ltp,
+                                "open": open_p,
+                                "high": high_p,
+                                "low": low_p,
+                                "close": prev_close if prev_close > 0.0 else ltp,
+                                "prev_close": prev_close,
+                                "volume": float(data.get("volume", 0.0)),
+                                "timestamp": datetime.now()
+                            }
+                            self.last_valid_spot = ltp
+                            self.last_valid_spot_quote = quote
+
+                            if prev_close > 1000.0 and abs(prev_close - ltp) > 0.01:
+                                self.cached_prev_day_close = prev_close
+                                self.cached_prev_day_close_date = today
+                            if open_p > 1000.0 and self.cached_day_open <= 0.0:
+                                self.cached_day_open = open_p
+                                self.cached_day_open_date = today
+                            return quote
                 elif isinstance(res, pd.DataFrame) and not res.empty:
                     row = res.iloc[0]
                     ltp = float(row.get("ltp", 0.0))
@@ -277,7 +370,11 @@ class DualEngineDataFeed:
                             self.cached_day_open_date = today
                         return quote
             except Exception as e:
-                logger.warning(f"Error fetching spot quote from API: {e}")
+                err_str = str(e)
+                if "805" in err_str or "Rate limit" in err_str:
+                    self._trigger_rate_limit_backoff(f"Spot quote rate limit exception (805): {e}")
+                else:
+                    logger.warning(f"Error fetching spot quote from API: {e}")
 
         # If client is connected but dropped a single packet/tick, return last known valid quote
         if self.last_valid_spot_quote:
@@ -406,61 +503,110 @@ class DualEngineDataFeed:
         """
         Fetches high-speed real-time quote and 5-level market depth (L2 order book)
         for a specific target option contract on NFO.
+        Uses TTL caching and token rate limiting to prevent broker error 805.
         Returns:
           ltp, bid, ask, bid_qty, ask_qty, volume, oi, depth (buy/sell level lists)
         """
         clean_sym = str(symbol).upper().strip()
+        now_t = time.time()
+        ttl = getattr(self.config, "option_depth_cache_ttl_sec", 1.0)
+
+        # 1. Fast Cache Hit: If cached depth quote for this symbol is within TTL, return immediately
+        if clean_sym in self.option_depth_cache:
+            entry = self.option_depth_cache[clean_sym]
+            cached_quote = entry.get("quote", entry)
+            cached_at = entry.get("fetched_at", 0.0)
+            if (now_t - cached_at) < ttl:
+                c = dict(cached_quote)
+                c["timestamp"] = datetime.now()
+                return c
+
+        # 2. Rate Limit Backoff Shield: Return cached depth if in backoff window
+        if now_t < self._rate_limit_backoff_until and clean_sym in self.option_depth_cache:
+            entry = self.option_depth_cache[clean_sym]
+            c = dict(entry.get("quote", entry))
+            c["timestamp"] = datetime.now()
+            return c
+
         if self.client and clean_sym:
+            with self._limiter_lock:
+                min_interval = getattr(self.config, "broker_quote_min_interval_sec", 1.05)
+                time_since_quote = now_t - self._last_broker_quote_time
+                if time_since_quote < min_interval:
+                    if clean_sym in self.option_depth_cache:
+                        entry = self.option_depth_cache[clean_sym]
+                        c = dict(entry.get("quote", entry))
+                        c["timestamp"] = datetime.now()
+                        return c
+                    else:
+                        time.sleep(min_interval - time_since_quote)
+                self._last_broker_quote_time = time.time()
+
             try:
                 res = self.client.quotes(symbol=clean_sym, exchange="NFO")
-                if isinstance(res, dict) and res.get("status") == "success":
-                    data = res.get("data", res)
-                    ltp = float(data.get("ltp", 0.0))
-                    bid = float(data.get("bid", 0.0))
-                    ask = float(data.get("ask", 0.0))
-                    bid_qty = float(data.get("bid_qty", data.get("total_buy_qty", 0.0)))
-                    ask_qty = float(data.get("ask_qty", data.get("total_sell_qty", 0.0)))
-                    depth_raw = data.get("depth", {})
-                    
-                    buy_levels = depth_raw.get("buy", depth_raw.get("bids", []))
-                    sell_levels = depth_raw.get("sell", depth_raw.get("asks", []))
-                    
-                    # Synthesize top level if depth list is empty but top bid/ask present
-                    if not buy_levels and bid > 0:
-                        buy_levels = [{"price": bid, "quantity": int(bid_qty) if bid_qty > 0 else 500, "orders": 1}]
-                    if not sell_levels and ask > 0:
-                        sell_levels = [{"price": ask, "quantity": int(ask_qty) if ask_qty > 0 else 500, "orders": 1}]
+                if isinstance(res, dict):
+                    if res.get("status") == "failed" or "805" in str(res):
+                        self._trigger_rate_limit_backoff(f"Option depth quote rate limit hit (805) for {clean_sym}")
+                        if clean_sym in self.option_depth_cache:
+                            entry = self.option_depth_cache[clean_sym]
+                            return dict(entry.get("quote", entry))
 
-                    depth = {
-                        "buy": buy_levels,
-                        "sell": sell_levels
-                    }
+                    if res.get("status") == "success":
+                        data = res.get("data", res)
+                        ltp = float(data.get("ltp", 0.0))
+                        bid = float(data.get("bid", 0.0))
+                        ask = float(data.get("ask", 0.0))
+                        bid_qty = float(data.get("bid_qty", data.get("total_buy_qty", 0.0)))
+                        ask_qty = float(data.get("ask_qty", data.get("total_sell_qty", 0.0)))
+                        depth_raw = data.get("depth", {})
+                        
+                        buy_levels = depth_raw.get("buy", depth_raw.get("bids", []))
+                        sell_levels = depth_raw.get("sell", depth_raw.get("asks", []))
+                        
+                        # Synthesize top level if depth list is empty but top bid/ask present
+                        if not buy_levels and bid > 0:
+                            buy_levels = [{"price": bid, "quantity": int(bid_qty) if bid_qty > 0 else 500, "orders": 1}]
+                        if not sell_levels and ask > 0:
+                            sell_levels = [{"price": ask, "quantity": int(ask_qty) if ask_qty > 0 else 500, "orders": 1}]
 
-                    calc_ltp = ltp if ltp > 0 else (bid + ask) / 2.0 if (bid > 0 and ask > 0) else 0.0
-                    quote = {
-                        "symbol": clean_sym,
-                        "ltp": calc_ltp,
-                        "bid": bid if bid > 0 else calc_ltp - 0.20,
-                        "ask": ask if ask > 0 else calc_ltp + 0.20,
-                        "bid_qty": bid_qty,
-                        "ask_qty": ask_qty,
-                        "volume": float(data.get("volume", 0.0)),
-                        "oi": float(data.get("oi", 0.0)),
-                        "high": float(data.get("high", calc_ltp)),
-                        "low": float(data.get("low", calc_ltp)),
-                        "close": float(data.get("close", calc_ltp)),
-                        "depth": depth,
-                        "timestamp": datetime.now()
-                    }
-                    if quote["ltp"] > 0:
-                        self.option_depth_cache[clean_sym] = quote
-                    return quote
+                        depth = {
+                            "buy": buy_levels,
+                            "sell": sell_levels
+                        }
+
+                        calc_ltp = ltp if ltp > 0 else (bid + ask) / 2.0 if (bid > 0 and ask > 0) else 0.0
+                        quote = {
+                            "symbol": clean_sym,
+                            "ltp": calc_ltp,
+                            "bid": bid if bid > 0 else calc_ltp - 0.20,
+                            "ask": ask if ask > 0 else calc_ltp + 0.20,
+                            "bid_qty": bid_qty,
+                            "ask_qty": ask_qty,
+                            "volume": float(data.get("volume", 0.0)),
+                            "oi": float(data.get("oi", 0.0)),
+                            "high": float(data.get("high", calc_ltp)),
+                            "low": float(data.get("low", calc_ltp)),
+                            "close": float(data.get("close", calc_ltp)),
+                            "depth": depth,
+                            "timestamp": datetime.now()
+                        }
+                        if quote["ltp"] > 0:
+                            self.option_depth_cache[clean_sym] = {
+                                "quote": quote,
+                                "fetched_at": time.time()
+                            }
+                        return quote
             except Exception as e:
-                logger.warning(f"Error fetching live option depth for {clean_sym}: {e}")
+                err_str = str(e)
+                if "805" in err_str or "Rate limit" in err_str:
+                    self._trigger_rate_limit_backoff(f"Option depth quote rate limit exception (805) for {clean_sym}: {e}")
+                else:
+                    logger.warning(f"Error fetching live option depth for {clean_sym}: {e}")
 
-            # Return cached depth if network glitch
+            # Return cached depth if network glitch or throttled
             if clean_sym in self.option_depth_cache:
-                cached = dict(self.option_depth_cache[clean_sym])
+                entry = self.option_depth_cache[clean_sym]
+                cached = dict(entry.get("quote", entry))
                 cached["timestamp"] = datetime.now()
                 return cached
 
@@ -499,8 +645,36 @@ class DualEngineDataFeed:
     def get_futures_quote(self) -> Dict[str, Any]:
         """
         Fetches real-time price and Open Interest for continuous NIFTY Futures.
+        Uses TTL caching and token rate limiting to eliminate redundant broker calls.
         """
+        now_t = time.time()
+        ttl = getattr(self.config, "futures_quote_cache_ttl_sec", 1.0)
+
+        # 1. Fast Cache Hit: If cached futures quote is within TTL, return immediately
+        if self._last_valid_fut_quote and (now_t - self._last_fut_fetch_time) < ttl:
+            cached = dict(self._last_valid_fut_quote)
+            cached["timestamp"] = datetime.now()
+            return cached
+
+        # 2. Rate Limit Backoff Shield: Return cached futures quote if in backoff window
+        if now_t < self._rate_limit_backoff_until and self._last_valid_fut_quote:
+            cached = dict(self._last_valid_fut_quote)
+            cached["timestamp"] = datetime.now()
+            return cached
+
         if self.client:
+            with self._limiter_lock:
+                min_interval = getattr(self.config, "broker_quote_min_interval_sec", 1.05)
+                time_since_quote = now_t - self._last_broker_quote_time
+                if time_since_quote < min_interval:
+                    if self._last_valid_fut_quote:
+                        cached = dict(self._last_valid_fut_quote)
+                        cached["timestamp"] = datetime.now()
+                        return cached
+                    else:
+                        time.sleep(min_interval - time_since_quote)
+                self._last_broker_quote_time = time.time()
+
             try:
                 # Query near-month futures symbol (e.g., NIFTY23NOV26FUT)
                 _, monthly_exp = self.get_active_expiries()
@@ -522,33 +696,50 @@ class DualEngineDataFeed:
                     fut_symbol = f"{self.config.symbol}-FUT"
 
                 res = self.client.quotes(symbol=fut_symbol, exchange="NFO")
-                if isinstance(res, dict) and res.get("status") == "success":
-                    data = res.get("data", res)
-                    ltp = float(data.get("ltp", 0.0))
-                    open_p = float(data.get("open", ltp))
-                    oi = float(data.get("oi", 0.0))
-                    delta_p = ltp - self.prev_fut_price if self.prev_fut_price > 0 else 0.0
-                    delta_oi = oi - self.prev_fut_oi if self.prev_fut_oi > 0 else 0.0
-                    self.prev_fut_price = ltp
-                    self.prev_fut_oi = oi
-                    return {
-                        "ltp": ltp,
-                        "open": open_p,
-                        "oi": oi,
-                        "delta_p": delta_p,
-                        "delta_oi": delta_oi,
-                        "volume": float(data.get("volume", 0.0)),
-                        "bid": float(data.get("bid", 0.0)),
-                        "ask": float(data.get("ask", 0.0)),
-                        "bid_qty": float(data.get("bid_qty", data.get("total_buy_qty", 0.0))),
-                        "ask_qty": float(data.get("ask_qty", data.get("total_sell_qty", 0.0))),
-                        "depth": data.get("depth", {}),
-                        "timestamp": datetime.now()
-                    }
-            except Exception as e:
-                logger.warning(f"Error fetching futures quote: {e}")
+                self._last_fut_fetch_time = time.time()
 
-        # Fallback simulation values
+                if isinstance(res, dict):
+                    if res.get("status") == "failed" or "805" in str(res):
+                        self._trigger_rate_limit_backoff("Futures quote rate limit hit (805)")
+                        if self._last_valid_fut_quote:
+                            return dict(self._last_valid_fut_quote)
+
+                    if res.get("status") == "success":
+                        data = res.get("data", res)
+                        ltp = float(data.get("ltp", 0.0))
+                        open_p = float(data.get("open", ltp))
+                        oi = float(data.get("oi", 0.0))
+                        delta_p = ltp - self.prev_fut_price if self.prev_fut_price > 0 else 0.0
+                        delta_oi = oi - self.prev_fut_oi if self.prev_fut_oi > 0 else 0.0
+                        self.prev_fut_price = ltp
+                        self.prev_fut_oi = oi
+                        fut_dict = {
+                            "ltp": ltp,
+                            "open": open_p,
+                            "oi": oi,
+                            "delta_p": delta_p,
+                            "delta_oi": delta_oi,
+                            "volume": float(data.get("volume", 0.0)),
+                            "bid": float(data.get("bid", 0.0)),
+                            "ask": float(data.get("ask", 0.0)),
+                            "bid_qty": float(data.get("bid_qty", data.get("total_buy_qty", 0.0))),
+                            "ask_qty": float(data.get("ask_qty", data.get("total_sell_qty", 0.0))),
+                            "depth": data.get("depth", {}),
+                            "timestamp": datetime.now()
+                        }
+                        self._last_valid_fut_quote = fut_dict
+                        return fut_dict
+            except Exception as e:
+                err_str = str(e)
+                if "805" in err_str or "Rate limit" in err_str:
+                    self._trigger_rate_limit_backoff(f"Futures quote rate limit exception (805): {e}")
+                else:
+                    logger.warning(f"Error fetching futures quote: {e}")
+
+        if self._last_valid_fut_quote:
+            cached = dict(self._last_valid_fut_quote)
+            cached["timestamp"] = datetime.now()
+            return cached
         return {
             "ltp": 24545.0,
             "open": 24545.0,
@@ -575,6 +766,10 @@ class DualEngineDataFeed:
     ) -> Tuple[float, List[Dict[str, Any]]]:
         """
         Fetches option chain for NIFTY across ATM +/- strike_count strikes with Greeks.
+        Employs intelligent in-memory superset slicing and TTL caching:
+          - If a chain with strike_count >= requested strike_count was fetched within TTL,
+            returns the sliced chain in < 0.1ms without any broker network roundtrip.
+          - Strictly prevents duplicate 42/62 quote requests that cause broker error 805.
         Returns: (underlying_ltp, chain_list)
         """
         if expiry is None:
@@ -583,7 +778,54 @@ class DualEngineDataFeed:
         if expiry:
             expiry = str(expiry).replace("-", "").upper()
 
+        now_t = time.time()
+        ttl = getattr(self.config, "option_chain_cache_ttl_sec", 3.0)
+
+        # 1. Fast Cache Hit / In-Memory Superset Slicing
+        if self.cached_chain_data:
+            c_exp = self.cached_chain_data.get("expiry")
+            c_ltp = self.cached_chain_data.get("underlying_ltp", 0.0)
+            c_strikes = self.cached_chain_data.get("strike_count", 0)
+            c_chain = self.cached_chain_data.get("chain", [])
+            c_time = self.cached_chain_data.get("fetched_at", 0.0)
+            c_greeks = self.cached_chain_data.get("with_greeks", False)
+
+            if c_exp == expiry and (now_t - c_time) < ttl:
+                # If cached chain satisfies greeks requirement and has equal or greater strikes
+                if c_strikes >= strike_count and (not with_greeks or c_greeks):
+                    if c_strikes == strike_count:
+                        return c_ltp, [dict(x) for x in c_chain]
+                    sliced = self._slice_option_chain(c_chain, c_ltp, strike_count)
+                    if sliced:
+                        return c_ltp, sliced
+
+                # Safety cooldown: If fetched < 1.2s ago, return cached chain (sliced if possible)
+                # to strictly prevent back-to-back 805 rate limit breaches
+                if (now_t - c_time) < 1.2:
+                    sliced = self._slice_option_chain(c_chain, c_ltp, strike_count)
+                    return c_ltp, sliced if sliced else [dict(x) for x in c_chain]
+
+        # 2. Broker Rate Limit Backoff Shield: Return cached chain if in backoff window
+        if now_t < self._rate_limit_backoff_until and self.cached_chain_data:
+            c_ltp = self.cached_chain_data.get("underlying_ltp", 0.0)
+            c_chain = self.cached_chain_data.get("chain", [])
+            sliced = self._slice_option_chain(c_chain, c_ltp, strike_count)
+            return c_ltp, sliced if sliced else [dict(x) for x in c_chain]
+
         if self.client and expiry:
+            with self._limiter_lock:
+                min_interval = getattr(self.config, "broker_quote_min_interval_sec", 1.05)
+                time_since_quote = now_t - self._last_broker_quote_time
+                if time_since_quote < min_interval:
+                    if self.cached_chain_data:
+                        c_ltp = self.cached_chain_data.get("underlying_ltp", 0.0)
+                        c_chain = self.cached_chain_data.get("chain", [])
+                        sliced = self._slice_option_chain(c_chain, c_ltp, strike_count)
+                        return c_ltp, sliced if sliced else [dict(x) for x in c_chain]
+                    else:
+                        time.sleep(min_interval - time_since_quote)
+                self._last_broker_quote_time = time.time()
+
             try:
                 res = self.client.optionchain(
                     underlying=self.config.symbol,
@@ -592,12 +834,48 @@ class DualEngineDataFeed:
                     strike_count=strike_count,
                     with_greeks=with_greeks
                 )
-                if isinstance(res, dict) and res.get("status") == "success":
-                    underlying_ltp = float(res.get("underlying_ltp", 0.0))
-                    chain = res.get("chain", [])
-                    return underlying_ltp, chain
+                if isinstance(res, dict):
+                    if res.get("status") == "failed" or "805" in str(res):
+                        self._trigger_rate_limit_backoff("Option chain rate limit hit (805)")
+                        if self.cached_chain_data:
+                            c_ltp = self.cached_chain_data.get("underlying_ltp", 0.0)
+                            c_chain = self.cached_chain_data.get("chain", [])
+                            sliced = self._slice_option_chain(c_chain, c_ltp, strike_count)
+                            return c_ltp, sliced if sliced else [dict(x) for x in c_chain]
+
+                    if res.get("status") == "success":
+                        underlying_ltp = float(res.get("underlying_ltp", 0.0))
+                        chain = res.get("chain", [])
+                        if underlying_ltp > 0 and chain:
+                            self.cached_chain_data = {
+                                "expiry": expiry,
+                                "underlying_ltp": underlying_ltp,
+                                "strike_count": strike_count,
+                                "chain": chain,
+                                "with_greeks": with_greeks,
+                                "fetched_at": time.time()
+                            }
+                            if underlying_ltp > 1000.0:
+                                self.last_valid_spot = underlying_ltp
+                        return underlying_ltp, chain
             except Exception as e:
-                logger.warning(f"Error fetching option chain from API: {e}")
+                err_str = str(e)
+                if "805" in err_str or "Rate limit" in err_str:
+                    self._trigger_rate_limit_backoff(f"Option chain rate limit exception (805): {e}")
+                    if self.cached_chain_data:
+                        c_ltp = self.cached_chain_data.get("underlying_ltp", 0.0)
+                        c_chain = self.cached_chain_data.get("chain", [])
+                        sliced = self._slice_option_chain(c_chain, c_ltp, strike_count)
+                        return c_ltp, sliced if sliced else [dict(x) for x in c_chain]
+                else:
+                    logger.warning(f"Error fetching option chain from API: {e}")
+
+        # If we have cached chain data from earlier, return it
+        if self.cached_chain_data:
+            c_ltp = self.cached_chain_data.get("underlying_ltp", 0.0)
+            c_chain = self.cached_chain_data.get("chain", [])
+            sliced = self._slice_option_chain(c_chain, c_ltp, strike_count)
+            return c_ltp, sliced if sliced else [dict(x) for x in c_chain]
 
         # Offline / Mock Fallback Option Chain for testing
         spot = 24500.0
@@ -717,18 +995,30 @@ class DualEngineDataFeed:
     # 5. Stream 4: India VIX
     # --------------------------------------------------------------------------
     def get_india_vix(self) -> float:
-        """Fetches the real-time value of India VIX."""
+        """Fetches the real-time value of India VIX with TTL caching."""
+        now_t = time.time()
+        ttl = getattr(self.config, "vix_cache_ttl_sec", 15.0)
+        if self.cached_vix > 0 and (now_t - self._last_vix_fetch_time) < ttl:
+            return self.cached_vix
+
         if self.client:
             try:
                 res = self.client.quotes(symbol="INDIA VIX", exchange="NSE_INDEX")
+                self._last_vix_fetch_time = time.time()
                 if isinstance(res, dict) and res.get("status") == "success":
                     data = res.get("data", res)
-                    return float(data.get("ltp", 14.0))
+                    val = float(data.get("ltp", 14.0))
+                    if val > 0:
+                        self.cached_vix = val
+                        return val
                 elif isinstance(res, pd.DataFrame) and not res.empty:
-                    return float(res.iloc[0].get("ltp", 14.0))
+                    val = float(res.iloc[0].get("ltp", 14.0))
+                    if val > 0:
+                        self.cached_vix = val
+                        return val
             except Exception as e:
                 logger.warning(f"Error fetching India VIX: {e}")
-        return 14.50
+        return self.cached_vix if self.cached_vix > 0 else 14.50
 
     # --------------------------------------------------------------------------
     # 6. Synchronous Market Snapshot Generator
