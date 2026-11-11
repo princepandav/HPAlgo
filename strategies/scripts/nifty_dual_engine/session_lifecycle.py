@@ -201,22 +201,53 @@ class SessionLifecycleEngine:
 
         p_bull = gex_dex_profile.p_bullish_conviction
         p_bear = gex_dex_profile.p_bearish_conviction
+        zero_flip = gex_dex_profile.zero_gamma_flip
 
-        if p_bull > 0.60 or (trap_context == "CALLS_TRAPPED" and total_pe_doi > total_ce_doi):
-            regime = "TRENDING_BULLISH"
-            dominant_party = "PUT_WRITERS"
-            morning_commit = "CALL_COVERING_PUT_RAMPING"
-            directive = "ONLY_BUY_CALLS"
-        elif p_bear > 0.60 or (trap_context == "PUTS_TRAPPED" and total_ce_doi > total_pe_doi):
-            regime = "TRENDING_BEARISH"
-            dominant_party = "CALL_WRITERS"
-            morning_commit = "PUT_UNWINDING_CALL_RAMPING"
-            directive = "ONLY_BUY_PUTS"
+        # Ground Truth Structural Lockout:
+        # If market opened with CALLS_TRAPPED (Gap Up) and Spot is above Zero Gamma Flip,
+        # Call writers are underwater. ONLY_BUY_PUTS is strictly prohibited unless Spot breaks below Zero Flip.
+        # Conversely, if market opened with PUTS_TRAPPED (Gap Down) and Spot is below Zero Gamma Flip,
+        # Put writers are underwater. ONLY_BUY_CALLS is strictly prohibited unless Spot breaks above Zero Flip.
+        if trap_context == "CALLS_TRAPPED" and spot_price >= zero_flip:
+            if p_bull >= 0.50 or total_pe_doi >= total_ce_doi:
+                regime = "TRENDING_BULLISH"
+                dominant_party = "PUT_WRITERS"
+                morning_commit = "CALL_COVERING_PUT_RAMPING"
+                directive = "ONLY_BUY_CALLS"
+            else:
+                regime = "PINNED_RANGE"
+                dominant_party = "STRADDLE_SELLERS"
+                morning_commit = "BALANCED_TWO_WAY_WRITING"
+                directive = "RANGE_BOUND_FADE"
+
+        elif trap_context == "PUTS_TRAPPED" and spot_price <= zero_flip:
+            if p_bear >= 0.50 or total_ce_doi >= total_pe_doi:
+                regime = "TRENDING_BEARISH"
+                dominant_party = "CALL_WRITERS"
+                morning_commit = "PUT_UNWINDING_CALL_RAMPING"
+                directive = "ONLY_BUY_PUTS"
+            else:
+                regime = "PINNED_RANGE"
+                dominant_party = "STRADDLE_SELLERS"
+                morning_commit = "BALANCED_TWO_WAY_WRITING"
+                directive = "RANGE_BOUND_FADE"
+
         else:
-            regime = "PINNED_RANGE"
-            dominant_party = "STRADDLE_SELLERS"
-            morning_commit = "BALANCED_TWO_WAY_WRITING"
-            directive = "RANGE_BOUND_FADE"
+            if p_bull > 0.60 and spot_price >= zero_flip:
+                regime = "TRENDING_BULLISH"
+                dominant_party = "PUT_WRITERS"
+                morning_commit = "CALL_COVERING_PUT_RAMPING"
+                directive = "ONLY_BUY_CALLS"
+            elif p_bear > 0.60 and spot_price <= zero_flip:
+                regime = "TRENDING_BEARISH"
+                dominant_party = "CALL_WRITERS"
+                morning_commit = "PUT_UNWINDING_CALL_RAMPING"
+                directive = "ONLY_BUY_PUTS"
+            else:
+                regime = "PINNED_RANGE"
+                dominant_party = "STRADDLE_SELLERS"
+                morning_commit = "BALANCED_TWO_WAY_WRITING"
+                directive = "RANGE_BOUND_FADE"
 
         thesis = SessionThesis(
             timestamp=timestamp,

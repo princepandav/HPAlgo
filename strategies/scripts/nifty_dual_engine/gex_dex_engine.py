@@ -392,10 +392,32 @@ class GEXDEXExposureEngine:
         net_gex_cr = total_call_gex + total_put_gex
 
         # Aggregate Writer Bias Ratio
-        total_pe_exp = sum(m.pe_oi * abs(m.pe_delta) for m in strike_metrics.values())
-        total_ce_exp = sum(m.ce_oi * m.ce_delta for m in strike_metrics.values())
-        tot_exp_sum = total_pe_exp + total_ce_exp
-        writer_bias_ratio = (total_pe_exp - total_ce_exp) / tot_exp_sum if tot_exp_sum > 0 else 0.0
+        # Focus on Active ATM and OTM Writing Zones:
+        # Put writers actively write at strikes <= Spot + 50 (Defending downside)
+        # Call writers actively write at strikes >= Spot - 50 (Defending upside)
+        # Weight by Gamma to focus on active market-making strikes and eliminate deep ITM legacy distortion
+        gamma_pe_exp = sum(m.pe_oi * m.gamma * abs(m.pe_delta) for m in strike_metrics.values())
+        gamma_ce_exp = sum(m.ce_oi * m.gamma * m.ce_delta for m in strike_metrics.values())
+        gamma_tot = gamma_pe_exp + gamma_ce_exp
+
+        # OTM/ATM Moneyness boundary writer exposure
+        active_pe_exp = sum(m.pe_oi * abs(m.pe_delta) for k, m in strike_metrics.items() if k <= spot_price + 50.0)
+        active_ce_exp = sum(m.ce_oi * m.ce_delta for k, m in strike_metrics.items() if k >= spot_price - 50.0)
+        active_tot = active_pe_exp + active_ce_exp
+
+        if gamma_tot > 0 and active_tot > 0:
+            writer_bias_gamma = (gamma_pe_exp - gamma_ce_exp) / gamma_tot
+            writer_bias_otm = (active_pe_exp - active_ce_exp) / active_tot
+            writer_bias_ratio = 0.60 * writer_bias_gamma + 0.40 * writer_bias_otm
+        elif active_tot > 0:
+            writer_bias_ratio = (active_pe_exp - active_ce_exp) / active_tot
+        else:
+            total_pe_exp = sum(m.pe_oi * abs(m.pe_delta) for m in strike_metrics.values())
+            total_ce_exp = sum(m.ce_oi * m.ce_delta for m in strike_metrics.values())
+            tot_exp_sum = total_pe_exp + total_ce_exp
+            writer_bias_ratio = (total_pe_exp - total_ce_exp) / tot_exp_sum if tot_exp_sum > 0 else 0.0
+
+        writer_bias_ratio = max(-1.0, min(1.0, writer_bias_ratio))
 
         # 5. Online Statistical Tracking (Welford's Algorithm)
         self.writer_dex_stats.update(total_writer_dex)
@@ -420,25 +442,36 @@ class GEXDEXExposureEngine:
         # Gamma King: Absolute maximum GEX concentration across any strike
         gamma_king = max(strike_metrics.items(), key=lambda x: abs(x[1].net_gex_cr))[0] if strike_metrics else spot_price
 
-        # 8. Adaptive Confirmation: Normalized Logistic Sigmoid Probability
+        # 8. Dealer Gamma Flip Coupling:
+        # In Options Market Making:
+        # Spot > ZeroFlip = Dealers are LONG GAMMA (Market stabilizes, selloffs are bought, violent bleed down is suppressed)
+        # Spot < ZeroFlip = Dealers are SHORT GAMMA (Market is volatile, selloffs accelerate)
+        corridor_w = max(100.0, call_wall - put_wall)
+        flip_dist = spot_price - zero_flip
+        flip_bias = math.tanh(flip_dist / (corridor_w * 0.50))  # Bounded [-1.0, +1.0]
+
+        # 9. Adaptive Confirmation: Normalized Logistic Sigmoid Probability
         # Continuous mathematical inputs, ZERO hardcoded cutoffs
-        bull_logit = (2.2 * writer_bias_ratio) + (0.7 * dex_z)
+        bull_logit = (2.0 * writer_bias_ratio) + (0.5 * dex_z) + (1.2 * flip_bias)
         p_bull = 1.0 / (1.0 + math.exp(-max(min(bull_logit, 10.0), -10.0)))
 
-        bear_logit = (-2.2 * writer_bias_ratio) - (0.7 * dex_z)
+        bear_logit = (-2.0 * writer_bias_ratio) - (0.5 * dex_z) - (1.2 * flip_bias)
         p_bear = 1.0 / (1.0 + math.exp(-max(min(bear_logit, 10.0), -10.0)))
 
-        # 9. Regime Classification using Continuous Probabilities
+        # 10. Regime Classification using Continuous Probabilities
         if p_bull > 0.58:
             if spot_price > call_wall and net_gex_cr < 0:
                 regime = "GAMMA_SQUEEZE"
             else:
                 regime = "CONTROLLED_GRIND_UP"
         elif p_bear > 0.58:
+            # Physical rule: Waterfall dump or slow bleed down requires Spot to NOT be deep in Dealer Long Gamma territory
             if spot_price < put_wall and net_gex_cr < 0:
                 regime = "WATERFALL_DUMP"
-            else:
+            elif spot_price < zero_flip + 25.0:
                 regime = "SLOW_BLEED_DOWN"
+            else:
+                regime = "BALANCED_RANGE"
         else:
             regime = "BALANCED_RANGE"
 

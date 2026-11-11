@@ -86,6 +86,12 @@ class DualEngineDataFeed:
         self.last_valid_spot_quote: Optional[Dict[str, Any]] = None
         self.option_depth_cache: Dict[str, Dict[str, Any]] = {}
 
+        # Official Previous Day Close and Day Open Session Caches (Ground Truth)
+        self.cached_prev_day_close: float = 0.0
+        self.cached_prev_day_close_date: Optional[Any] = None
+        self.cached_day_open: float = 0.0
+        self.cached_day_open_date: Optional[Any] = None
+
     # --------------------------------------------------------------------------
     # 1. Active Expiry Discovery
     # --------------------------------------------------------------------------
@@ -192,7 +198,9 @@ class DualEngineDataFeed:
         """
         Fetches the real-time LTP and day metrics for Spot NIFTY.
         Caches last valid spot to prevent false dummy drops (e.g. 24500 artifact).
+        Accurately extracts prev_close and day open.
         """
+        today = datetime.now().date()
         if self.client:
             try:
                 res = self.client.quotes(symbol=self.config.symbol, exchange="NSE_INDEX")
@@ -200,42 +208,82 @@ class DualEngineDataFeed:
                     data = res.get("data", res)
                     ltp = float(data.get("ltp", 0.0))
                     if ltp > 0.0:
+                        open_p = float(data.get("open", ltp))
+                        high_p = float(data.get("high", ltp))
+                        low_p = float(data.get("low", ltp))
+                        ohlc = data.get("ohlc", {}) if isinstance(data.get("ohlc"), dict) else {}
+                        raw_prev = (
+                            data.get("prev_close")
+                            or data.get("previous_close")
+                            or ohlc.get("close")
+                            or data.get("close")
+                            or 0.0
+                        )
+                        prev_close = float(raw_prev) if raw_prev else 0.0
+
                         quote = {
                             "ltp": ltp,
-                            "open": float(data.get("open", ltp)),
-                            "high": float(data.get("high", ltp)),
-                            "low": float(data.get("low", ltp)),
-                            "close": float(data.get("close", ltp)),
+                            "open": open_p,
+                            "high": high_p,
+                            "low": low_p,
+                            "close": prev_close if prev_close > 0.0 else ltp,
+                            "prev_close": prev_close,
                             "volume": float(data.get("volume", 0.0)),
                             "timestamp": datetime.now()
                         }
                         self.last_valid_spot = ltp
                         self.last_valid_spot_quote = quote
+
+                        if prev_close > 1000.0 and abs(prev_close - ltp) > 0.01:
+                            self.cached_prev_day_close = prev_close
+                            self.cached_prev_day_close_date = today
+                        if open_p > 1000.0 and self.cached_day_open <= 0.0:
+                            self.cached_day_open = open_p
+                            self.cached_day_open_date = today
                         return quote
                 elif isinstance(res, pd.DataFrame) and not res.empty:
                     row = res.iloc[0]
                     ltp = float(row.get("ltp", 0.0))
                     if ltp > 0.0:
+                        open_p = float(row.get("open", ltp))
+                        high_p = float(row.get("high", ltp))
+                        low_p = float(row.get("low", ltp))
+                        raw_prev = (
+                            row.get("prev_close")
+                            or row.get("previous_close")
+                            or row.get("close")
+                            or 0.0
+                        )
+                        prev_close = float(raw_prev) if raw_prev else 0.0
+
                         quote = {
                             "ltp": ltp,
-                            "open": float(row.get("open", ltp)),
-                            "high": float(row.get("high", ltp)),
-                            "low": float(row.get("low", ltp)),
-                            "close": float(row.get("close", ltp)),
+                            "open": open_p,
+                            "high": high_p,
+                            "low": low_p,
+                            "close": prev_close if prev_close > 0.0 else ltp,
+                            "prev_close": prev_close,
                             "volume": float(row.get("volume", 0.0)),
                             "timestamp": datetime.now()
                         }
                         self.last_valid_spot = ltp
                         self.last_valid_spot_quote = quote
+
+                        if prev_close > 1000.0 and abs(prev_close - ltp) > 0.01:
+                            self.cached_prev_day_close = prev_close
+                            self.cached_prev_day_close_date = today
+                        if open_p > 1000.0 and self.cached_day_open <= 0.0:
+                            self.cached_day_open = open_p
+                            self.cached_day_open_date = today
                         return quote
             except Exception as e:
                 logger.warning(f"Error fetching spot quote from API: {e}")
 
-            # If client is connected but dropped a single packet/tick, return last known valid quote
-            if self.last_valid_spot_quote:
-                stale_quote = dict(self.last_valid_spot_quote)
-                stale_quote["timestamp"] = datetime.now()
-                return stale_quote
+        # If client is connected but dropped a single packet/tick, return last known valid quote
+        if self.last_valid_spot_quote:
+            stale_quote = dict(self.last_valid_spot_quote)
+            stale_quote["timestamp"] = datetime.now()
+            return stale_quote
 
         # Offline / simulation fallback
         default_spot = self.last_valid_spot if self.last_valid_spot > 0 else 24500.0
@@ -245,9 +293,111 @@ class DualEngineDataFeed:
             "high": default_spot + 20.0,
             "low": default_spot - 30.0,
             "close": default_spot,
+            "prev_close": default_spot,
             "volume": 0.0,
             "timestamp": datetime.now()
         }
+
+    def get_previous_day_close(self) -> float:
+        """
+        Returns the official closing price of Spot NIFTY for the previous trading day.
+        Ground Truth Hierarchy:
+          1. Cached previous day close for today's session.
+          2. Live quote 'prev_close' if valid (> 1000 and not equal to ltp artifact).
+          3. Daily historical candle close for yesterday.
+          4. Fallback estimation.
+        """
+        today = datetime.now().date()
+        if self.cached_prev_day_close > 1000.0 and self.cached_prev_day_close_date == today:
+            return self.cached_prev_day_close
+
+        # Step 1: Check live quote
+        quote = self.get_spot_quote()
+        p_close = float(quote.get("prev_close", 0.0))
+        ltp = float(quote.get("ltp", 0.0))
+        if p_close > 1000.0 and (abs(p_close - ltp) > 0.01 or datetime.now().time() <= dt_time(9, 16)):
+            self.cached_prev_day_close = p_close
+            self.cached_prev_day_close_date = today
+            return p_close
+
+        # Step 2: Query historical daily candles
+        if self.client:
+            try:
+                df = self.get_spot_candles(interval="D", days_back=7)
+                if isinstance(df, pd.DataFrame) and not df.empty and "close" in df.columns:
+                    if "timestamp" in df.columns:
+                        ts_series = pd.to_datetime(df["timestamp"])
+                        past_df = df[ts_series.dt.date < today]
+                        if not past_df.empty:
+                            hist_close = float(past_df.iloc[-1]["close"])
+                            if hist_close > 1000.0:
+                                self.cached_prev_day_close = hist_close
+                                self.cached_prev_day_close_date = today
+                                return hist_close
+                    if len(df) >= 2:
+                        hist_close = float(df.iloc[-2]["close"])
+                        if hist_close > 1000.0:
+                            self.cached_prev_day_close = hist_close
+                            self.cached_prev_day_close_date = today
+                            return hist_close
+            except Exception as e:
+                logger.warning(f"Could not fetch historical daily candle for previous close: {e}")
+
+        # Step 3: If quote had any non-zero prev_close
+        if p_close > 1000.0:
+            self.cached_prev_day_close = p_close
+            self.cached_prev_day_close_date = today
+            return p_close
+
+        # Step 4: Fallback
+        default_val = float(quote.get("open", quote.get("ltp", 24500.0)))
+        return default_val
+
+    def get_day_open_price(self) -> float:
+        """
+        Returns today's 09:15 official opening price of Spot NIFTY.
+        Ground Truth Hierarchy:
+          1. Cached day open for today's session.
+          2. Live quote 'open' price if valid.
+          3. First 1m candle of today at 09:15.
+          4. Current spot LTP.
+        """
+        today = datetime.now().date()
+        if self.cached_day_open > 1000.0 and self.cached_day_open_date == today:
+            return self.cached_day_open
+
+        quote = self.get_spot_quote()
+        open_p = float(quote.get("open", 0.0))
+        ltp = float(quote.get("ltp", 0.0))
+
+        if open_p > 1000.0 and (abs(open_p - ltp) > 0.01 or datetime.now().time() <= dt_time(9, 16)):
+            self.cached_day_open = open_p
+            self.cached_day_open_date = today
+            return open_p
+
+        # Check 1m candles for today's 09:15 open
+        if self.client:
+            try:
+                df_1m = self.get_spot_candles(interval="1m", days_back=1)
+                if isinstance(df_1m, pd.DataFrame) and not df_1m.empty and "open" in df_1m.columns:
+                    if "timestamp" in df_1m.columns:
+                        ts_series = pd.to_datetime(df_1m["timestamp"])
+                        today_df = df_1m[ts_series.dt.date == today]
+                        if not today_df.empty:
+                            bar_open = float(today_df.iloc[0]["open"])
+                            if bar_open > 1000.0:
+                                self.cached_day_open = bar_open
+                                self.cached_day_open_date = today
+                                return bar_open
+            except Exception as e:
+                logger.warning(f"Could not verify 1m open candle for day open: {e}")
+
+        if open_p > 1000.0:
+            self.cached_day_open = open_p
+            self.cached_day_open_date = today
+            return open_p
+
+        return ltp if ltp > 1000.0 else 24500.0
 
     # --------------------------------------------------------------------------
     # 2b. Stream 1b: Live Option Contract Quote & 5-Level Market Depth (L2)
@@ -375,6 +525,7 @@ class DualEngineDataFeed:
                 if isinstance(res, dict) and res.get("status") == "success":
                     data = res.get("data", res)
                     ltp = float(data.get("ltp", 0.0))
+                    open_p = float(data.get("open", ltp))
                     oi = float(data.get("oi", 0.0))
                     delta_p = ltp - self.prev_fut_price if self.prev_fut_price > 0 else 0.0
                     delta_oi = oi - self.prev_fut_oi if self.prev_fut_oi > 0 else 0.0
@@ -382,6 +533,7 @@ class DualEngineDataFeed:
                     self.prev_fut_oi = oi
                     return {
                         "ltp": ltp,
+                        "open": open_p,
                         "oi": oi,
                         "delta_p": delta_p,
                         "delta_oi": delta_oi,
@@ -399,6 +551,7 @@ class DualEngineDataFeed:
         # Fallback simulation values
         return {
             "ltp": 24545.0,
+            "open": 24545.0,
             "oi": 15000000.0,
             "delta_p": 12.0,
             "delta_oi": 25000.0,

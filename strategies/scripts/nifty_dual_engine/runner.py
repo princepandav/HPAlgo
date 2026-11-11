@@ -226,15 +226,16 @@ class NiftyDualEngineRunner:
 
         # Fetch opening Futures baseline
         fut_q = self.data_feed.get_futures_quote()
-        self.futures_engine.reset_session(opening_price=fut_q.get("ltp", 0.0), opening_oi=fut_q.get("oi", 0.0))
-        logger.info(f"[+] Base Opening Futures Locked: Price={fut_q.get('ltp')}, OI={fut_q.get('oi')}")
+        base_fut_price = float(fut_q.get("open") or fut_q.get("ltp", 0.0))
+        base_fut_oi = float(fut_q.get("oi", 0.0))
+        self.futures_engine.reset_session(opening_price=base_fut_price, opening_oi=base_fut_oi)
+        logger.info(f"[+] Base Opening Futures Locked: Price={base_fut_price}, OI={base_fut_oi}")
 
         # Execute 09:15 Overnight Inventory & Trap Scan
         try:
-            spot_ltp, opening_chain = self.data_feed.get_option_chain(self.weekly_expiry, strike_count=10, with_greeks=True)
-            spot_q = self.data_feed.get_spot_quote()
-            open_spot = spot_q.get("open", spot_ltp)
-            prev_close = spot_q.get("close", open_spot)
+            spot_ltp, opening_chain = self.data_feed.get_option_chain(self.weekly_expiry, strike_count=15, with_greeks=True)
+            open_spot = self.data_feed.get_day_open_price()
+            prev_close = self.data_feed.get_previous_day_close()
             overnight_prof = self.session_lifecycle.ingest_opening_baseline(
                 now, open_spot, prev_close, opening_chain
             )

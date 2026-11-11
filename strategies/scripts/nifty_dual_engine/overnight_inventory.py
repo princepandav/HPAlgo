@@ -104,26 +104,32 @@ class OvernightInventoryEngine:
         overnight_pcr = (total_pe_oi / total_ce_oi) if total_ce_oi > 0 else 1.0
         max_pain = self.calculate_max_pain(option_chain)
 
-        # Gap-Breached Trapped Pressure Analysis
-        # When market gaps up, overnight Call writers at strikes <= opening_spot are breached
-        # When market gaps down, overnight Put writers at strikes >= opening_spot are breached
-        if gap_pts > 10.0:
+        # Gap-Breached & Max Pain Dislocation Trapped Pressure Analysis
+        # When market gaps up or opens significantly above Max Pain, overnight Call writers are breached
+        # When market gaps down or opens significantly below Max Pain, overnight Put writers are breached
+        pain_dist = opening_spot - max_pain if max_pain > 0 else 0.0
+
+        if gap_pts > 10.0 or pain_dist > 50.0:
             for item in option_chain:
                 k = float(item.get("strike", 0.0))
                 ce_oi = float((item.get("ce", {}) or {}).get("oi", 0.0))
                 if k <= opening_spot:
                     trapped_ce_pressure += ce_oi * max(10.0, opening_spot - k)
             trapped_pe_pressure = 0.0
-            norm_trap_score = min(1.0, gap_pts / 50.0)
+            score_from_gap = gap_pts / 50.0 if gap_pts > 0 else 0.0
+            score_from_pain = pain_dist / 100.0 if pain_dist > 0 else 0.0
+            norm_trap_score = min(1.0, max(score_from_gap, score_from_pain))
             bias = "CALLS_TRAPPED"
-        elif gap_pts < -10.0:
+        elif gap_pts < -10.0 or pain_dist < -50.0:
             for item in option_chain:
                 k = float(item.get("strike", 0.0))
                 pe_oi = float((item.get("pe", {}) or {}).get("oi", 0.0))
                 if k >= opening_spot:
                     trapped_pe_pressure += pe_oi * max(10.0, k - opening_spot)
             trapped_ce_pressure = 0.0
-            norm_trap_score = max(-1.0, gap_pts / 50.0)
+            score_from_gap = gap_pts / 50.0 if gap_pts < 0 else 0.0
+            score_from_pain = pain_dist / 100.0 if pain_dist < 0 else 0.0
+            norm_trap_score = max(-1.0, min(score_from_gap, score_from_pain))
             bias = "PUTS_TRAPPED"
         else:
             trapped_ce_pressure = 0.0
