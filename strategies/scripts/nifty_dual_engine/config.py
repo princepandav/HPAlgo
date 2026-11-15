@@ -229,4 +229,14 @@ class EngineConfig:
     broker_quote_min_interval_sec: float = 1.05 # Minimum interval between outgoing broker quote requests (Dhan limit = 1.1s)
     broker_rate_limit_backoff_sec: float = 2.5  # Temporary backoff window on 805 / rate limit error
 
+    # --------------------------------------------------------------------------
+    # Module 16: Macro DEX Structural Engine & Absorption Elasticity
+    # --------------------------------------------------------------------------
+    enable_macro_dex_engine: bool = True
+    macro_dex_active_injection_threshold_cr: float = 300.0  # ₹ Cr active delta injection to confirm institutional footprint
+    macro_dex_absorption_spot_threshold_pts: float = 2.0    # Spot movement threshold to measure absorption elasticity
+    macro_dex_zscore_extreme: float = 1.50                 # Z-score threshold for extreme DEX imbalances
+    macro_dex_divergence_window_mins: int = 15             # Window for detecting DEX vs Spot divergence
+
+
 

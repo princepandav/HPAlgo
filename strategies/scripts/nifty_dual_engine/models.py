@@ -395,6 +395,7 @@ class StrategicRegimeSnapshot:
     spot_atr_1m: float = 12.0
     iv_estimate: float = 14.5
     updated_at: datetime = field(default_factory=datetime.now)
+    macro_dex_snapshot: Optional[Any] = None # Macro 3-Minute DEX Capital Deployment Snapshot
 
 
 @dataclass
@@ -411,6 +412,8 @@ class InstitutionalConsensusVerdict:
     cluster_score: float               # [0.0, 1.0]
     thesis_score: float                # [0.0, 1.0]
     gex_score: float                   # [0.0, 1.0]
+    macro_dex_score: float = 0.50      # [0.0, 1.0] Macro DEX capital injection & absorption score
     hard_veto_reason: Optional[str] = None
     telemetry_summary: str = ""
+
 

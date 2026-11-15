@@ -61,6 +61,7 @@ try:
     from .overnight_inventory import OvernightInventoryEngine
     from .session_lifecycle import SessionLifecycleEngine
     from .option_depth_engine import OptionDepthMicrostructureEngine
+    from .dex_macro_engine import MacroDEXEngine, MacroDEXSnapshot
 except ImportError:
     from config import EngineConfig
     from models import (
@@ -87,6 +88,7 @@ except ImportError:
     from overnight_inventory import OvernightInventoryEngine
     from session_lifecycle import SessionLifecycleEngine
     from option_depth_engine import OptionDepthMicrostructureEngine
+    from dex_macro_engine import MacroDEXEngine, MacroDEXSnapshot
 
 # Ensure Windows stdout/stderr safely handles unicode characters
 if hasattr(sys.stdout, "reconfigure"):
@@ -155,6 +157,14 @@ class NiftyDualEngineRunner:
         self.sweep_engine.gex_dex_engine = self.gex_dex_engine
         self.latest_gex_dex: Optional[MarketExposureProfile] = None
 
+        # Module 16: Macro 3-Minute DEX Capital Deployment & Absorption Engine
+        self.macro_dex_engine = MacroDEXEngine(
+            config=self.config,
+            lot_size=lot_size,
+            active_window_strikes=getattr(self.config, "active_window_strikes", 10)
+        )
+        self.latest_macro_dex: Optional[MacroDEXSnapshot] = None
+
         # Multi-Phase Session Lifecycle Engine (09:15 Scan -> 09:30 Thesis Lock -> Dynamic 30m Evolution)
         self.session_lifecycle = SessionLifecycleEngine(strike_step=self.config.strike_step, config=self.config)
 
@@ -206,8 +216,10 @@ class NiftyDualEngineRunner:
         self.cluster_engine.reset_session()
         self.sweep_engine.reset_session()
         self.gex_dex_engine.reset_session()
+        self.macro_dex_engine.reset_session()
         self.session_lifecycle.reset_session(now.strftime("%Y-%m-%d"))
         self.latest_gex_dex = None
+        self.latest_macro_dex = None
         self.latest_cluster_metrics = {"cluster_pcr": 1.0, "atm_pcr": 1.0}
         self.zone_entry_cooldowns.clear()
         self.latest_strategic_snapshot = None
@@ -406,6 +418,25 @@ class NiftyDualEngineRunner:
         gex_dex_prof = self.gex_dex_engine.evaluate(timestamp, spot_close, chain)
         self.latest_gex_dex = gex_dex_prof
 
+        # 6B. Component 4B: Macro 3-Minute DEX Capital Deployment & Absorption (Module 16)
+        dte_days = 4.0
+        if self.weekly_expiry:
+            try:
+                exp_dt = datetime.strptime(self.weekly_expiry, "%d%b%y").date()
+                cur_dt = timestamp.date() if isinstance(timestamp, datetime) else datetime.now().date()
+                diff_days = (exp_dt - cur_dt).days
+                dte_days = max(0.1, float(diff_days))
+            except Exception:
+                dte_days = 4.0
+
+        macro_dex_snap = self.macro_dex_engine.update_3m_snapshot(
+            timestamp=timestamp,
+            spot_price=spot_close,
+            option_chain=chain,
+            dte_days=dte_days
+        )
+        self.latest_macro_dex = macro_dex_snap
+
         # 7. Component 5: Multi-Phase Session Lifecycle State Machine (09:15 Scan -> 09:30 Thesis Lock -> Dynamic 30m Evolution)
         was_locked_before = self.session_lifecycle.is_thesis_locked
         lifecycle_phase, thesis = self.session_lifecycle.update_lifecycle_state(
@@ -467,6 +498,14 @@ class NiftyDualEngineRunner:
             f"State={gex_dex_prof.regime_state}"
         )
 
+        # Macro DEX Capital Deployment & Absorption Telemetry Log (Module 16)
+        if macro_dex_snap:
+            logger.info(
+                f"[MACRO DEX TELEMETRY {timestamp.strftime('%H:%M')}] {macro_dex_snap.telemetry_summary} | "
+                f"Fortress Support: {macro_dex_snap.fortress_support_strike:.0f} (Rs. {macro_dex_snap.fortress_support_dex_cr:,.0f} Cr) | "
+                f"Fortress Resist: {macro_dex_snap.fortress_resistance_strike:.0f} (Rs. {macro_dex_snap.fortress_resistance_dex_cr:,.0f} Cr)"
+            )
+
         # Create immutable thread-safe snapshot and atomically swap
         snapshot = StrategicRegimeSnapshot(
             timestamp=timestamp,
@@ -479,7 +518,8 @@ class NiftyDualEngineRunner:
             session_thesis=thesis,
             spot_atr_1m=self.rolling_1m_atr,
             iv_estimate=gex_dex_prof.market_iv if (gex_dex_prof and hasattr(gex_dex_prof, "market_iv")) else 14.5,
-            updated_at=datetime.now()
+            updated_at=datetime.now(),
+            macro_dex_snapshot=macro_dex_snap
         )
         with self._strategic_lock:
             self.latest_strategic_snapshot = snapshot
@@ -491,7 +531,8 @@ class NiftyDualEngineRunner:
             "cluster_metrics": cluster_metrics,
             "discovered_anchor": discovered_anchor,
             "gex_dex_profile": gex_dex_prof,
-            "session_thesis": thesis
+            "session_thesis": thesis,
+            "macro_dex_snapshot": macro_dex_snap
         }
 
     # --------------------------------------------------------------------------
@@ -645,16 +686,50 @@ class NiftyDualEngineRunner:
                 cluster_score=0.0,
                 thesis_score=0.0,
                 gex_score=0.0,
+                macro_dex_score=0.0,
                 hard_veto_reason=f"Institutional Thesis Veto: {thesis_reason}",
                 telemetry_summary="Hard Veto: Session Thesis Contradiction"
             )
 
-        # 1. Sub-Score: Futures Price-OI Compass (Weight 0.30)
+        # Check Hard Veto 3: Macro DEX Divergence (Module 16 Institutional Lie Detector)
+        if getattr(self.config, "enable_macro_dex_engine", True):
+            dex_div = self.macro_dex_engine.detect_dex_divergence(lookback_bars=5)
+            if dex_div:
+                if option_type == "CE" and dex_div["type"] == "BEARISH_DIVERGENCE_BULL_TRAP":
+                    return InstitutionalConsensusVerdict(
+                        approved=False,
+                        direction=direction,
+                        consensus_score=0.0,
+                        conviction_tier="REJECTED",
+                        futures_score=0.0,
+                        cluster_score=0.0,
+                        thesis_score=0.0,
+                        gex_score=0.0,
+                        macro_dex_score=0.0,
+                        hard_veto_reason=f"Macro DEX Hard Veto: {dex_div['reason']}",
+                        telemetry_summary="Hard Veto: Macro DEX Bearish Divergence (Bull Trap)"
+                    )
+                elif option_type == "PE" and dex_div["type"] == "BULLISH_DIVERGENCE_BEAR_TRAP":
+                    return InstitutionalConsensusVerdict(
+                        approved=False,
+                        direction=direction,
+                        consensus_score=0.0,
+                        conviction_tier="REJECTED",
+                        futures_score=0.0,
+                        cluster_score=0.0,
+                        thesis_score=0.0,
+                        gex_score=0.0,
+                        macro_dex_score=0.0,
+                        hard_veto_reason=f"Macro DEX Hard Veto: {dex_div['reason']}",
+                        telemetry_summary="Hard Veto: Macro DEX Bullish Divergence (Bear Trap)"
+                    )
+
+        # 1. Sub-Score: Futures Price-OI Compass (Weight 0.25)
         recent_regimes = self.futures_engine.get_recent_regimes(1)
         curr_fut_regime = recent_regimes[0] if recent_regimes else "NEUTRAL"
         abs_flag = self.futures_engine.futures_history[-1].get("absorption_flag", "NONE") if self.futures_engine.futures_history else "NONE"
 
-        w_fut = 0.30
+        w_fut = 0.25
         if zone_type == "SUPPORT":
             if curr_fut_regime in ("LONG_BUILDUP", "SHORT_COVERING"):
                 s_fut = 1.0
@@ -678,8 +753,8 @@ class NiftyDualEngineRunner:
             else:  # LONG_BUILDUP
                 s_fut = 0.10
 
-        # 2. Sub-Score: Cluster PCR Dominance (Weight 0.25)
-        w_cluster = 0.25
+        # 2. Sub-Score: Cluster PCR Dominance (Weight 0.20)
+        w_cluster = 0.20
         cluster_pcr = float(self.latest_cluster_metrics.get("cluster_pcr", 1.0))
         if zone_type == "SUPPORT":
             if cluster_pcr >= 1.25:
@@ -700,8 +775,8 @@ class NiftyDualEngineRunner:
             else:
                 s_cluster = 0.15
 
-        # 3. Sub-Score: Session Thesis Alignment (Weight 0.25)
-        w_thesis = 0.25
+        # 3. Sub-Score: Session Thesis Alignment (Weight 0.20)
+        w_thesis = 0.20
         if not self.session_lifecycle.is_thesis_locked:
             s_thesis = 0.70  # Neutral baseline before thesis lock
         else:
@@ -713,15 +788,58 @@ class NiftyDualEngineRunner:
             else:
                 s_thesis = 0.20
 
-        # 4. Sub-Score: GEX / DEX Adaptive Conviction (Weight 0.20)
-        w_gex = 0.20
+        # 4. Sub-Score: GEX / DEX Adaptive Conviction (Weight 0.15)
+        w_gex = 0.15
         if self.latest_gex_dex:
             p_conv = self.latest_gex_dex.p_bullish_conviction if option_type == "CE" else self.latest_gex_dex.p_bearish_conviction
             s_gex = min(1.0, max(0.0, p_conv))
         else:
             s_gex = 0.50
 
-        total_consensus = (w_fut * s_fut) + (w_cluster * s_cluster) + (w_thesis * s_thesis) + (w_gex * s_gex)
+        # 5. Sub-Score: Macro DEX Capital Injection & Absorption Elasticity (Weight 0.20)
+        w_macro_dex = 0.20
+        if self.latest_macro_dex:
+            snap = self.latest_macro_dex
+            regime = snap.absorption_regime
+            bias = snap.macro_directional_bias
+            inj = snap.active_delta_injection_cr
+
+            if zone_type == "SUPPORT":  # Looking to BUY_CALL
+                if regime in ("BULLISH_ABSORPTION", "TRUE_BULLISH_EXPANSION"):
+                    s_macro_dex = 1.0
+                elif bias == "BULLISH":
+                    s_macro_dex = 0.85
+                elif inj >= 150.0:
+                    s_macro_dex = 0.75
+                elif regime == "BALANCED_CHOP":
+                    s_macro_dex = 0.55
+                elif regime in ("BEARISH_ABSORPTION", "TRUE_BEARISH_EXPANSION") or bias == "BEARISH":
+                    s_macro_dex = 0.15
+                else:
+                    s_macro_dex = 0.40
+            else:  # RESISTANCE (Looking to BUY_PUT)
+                if regime in ("BEARISH_ABSORPTION", "TRUE_BEARISH_EXPANSION"):
+                    s_macro_dex = 1.0
+                elif bias == "BEARISH":
+                    s_macro_dex = 0.85
+                elif inj <= -150.0:
+                    s_macro_dex = 0.75
+                elif regime == "BALANCED_CHOP":
+                    s_macro_dex = 0.55
+                elif regime in ("BULLISH_ABSORPTION", "TRUE_BULLISH_EXPANSION") or bias == "BULLISH":
+                    s_macro_dex = 0.15
+                else:
+                    s_macro_dex = 0.40
+        else:
+            s_macro_dex = 0.50
+
+        total_consensus = (
+            (w_fut * s_fut) +
+            (w_cluster * s_cluster) +
+            (w_thesis * s_thesis) +
+            (w_gex * s_gex) +
+            (w_macro_dex * s_macro_dex)
+        )
         total_consensus = round(total_consensus, 4)
 
         thresh = getattr(self.config, "consensus_qualification_threshold", 0.60)
@@ -735,8 +853,9 @@ class NiftyDualEngineRunner:
             conviction_tier = "REJECTED"
 
         summary = (
-            f"Consensus={total_consensus:.1%} [Fut({s_fut:.2f})*0.30 + "
-            f"PCR({s_cluster:.2f})*0.25 + Thesis({s_thesis:.2f})*0.25 + GEX({s_gex:.2f})*0.20]"
+            f"Consensus={total_consensus:.1%} [Fut({s_fut:.2f})*0.25 + "
+            f"PCR({s_cluster:.2f})*0.20 + Thesis({s_thesis:.2f})*0.20 + "
+            f"GEX({s_gex:.2f})*0.15 + MacroDEX({s_macro_dex:.2f})*0.20]"
         )
 
         return InstitutionalConsensusVerdict(
@@ -748,6 +867,7 @@ class NiftyDualEngineRunner:
             cluster_score=s_cluster,
             thesis_score=s_thesis,
             gex_score=s_gex,
+            macro_dex_score=s_macro_dex,
             hard_veto_reason=None if approved else f"Consensus score {total_consensus:.1%} < {thresh:.0%} threshold",
             telemetry_summary=summary
         )
