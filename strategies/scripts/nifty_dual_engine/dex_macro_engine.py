@@ -123,12 +123,14 @@ class WelfordOnlineStats:
         self.M2 += delta * delta2
 
     def variance(self) -> float:
-        return self.M2 / self.count if self.count > 1 else 0.0
+        return self.M2 / (self.count - 1) if self.count > 1 else 0.0
 
     def std_dev(self) -> float:
         return math.sqrt(self.variance())
 
     def z_score(self, x: float) -> float:
+        if self.count < 3:
+            return 0.0
         s = self.std_dev()
         return (x - self.mean) / s if s > 1e-4 else 0.0
 
@@ -163,6 +165,9 @@ class MacroDEXEngine:
         self.absorption_spot_threshold_pts = getattr(config, "macro_dex_absorption_spot_threshold_pts", 2.0)
         self.zscore_extreme = getattr(config, "macro_dex_zscore_extreme", 1.50)
 
+        # Strike universe anchoring (prevents basket reconstitution noise)
+        self.session_anchor_strike: Optional[float] = None
+
         # Historical timeseries snapshots
         self.history: List[MacroDEXSnapshot] = []
         self.prev_snapshot: Optional[MacroDEXSnapshot] = None
@@ -175,8 +180,21 @@ class MacroDEXEngine:
         """Resets all intraday tracking buffers at 09:15 session open."""
         self.history.clear()
         self.prev_snapshot = None
+        self.session_anchor_strike = None
         self.net_dex_stats.reset()
         self.active_dex_stats.reset()
+
+    def normalize_oi_shares(self, oi_val: float) -> float:
+        """
+        Normalizes Open Interest to absolute underlying shares.
+        If OI is already in underlying shares (e.g. Dhan/NSE live feeds where OI is 10k - 10M), keeps it as is.
+        If OI is in contracts/lots (e.g. < 20,000 contracts), multiplies by lot_size.
+        """
+        if oi_val <= 0:
+            return 0.0
+        if oi_val >= 20000.0:
+            return oi_val
+        return oi_val * self.lot_size
 
     # --------------------------------------------------------------------------
     # Analytical Black-76 / Black-Scholes Greeks Engine
@@ -233,10 +251,16 @@ class MacroDEXEngine:
         elapsed_sec = (timestamp - self.prev_snapshot.timestamp).total_seconds() if self.prev_snapshot else 180.0
         elapsed_sec = max(10.0, elapsed_sec)
 
-        # Focus strikes within active window around ATM (ATM +/- active_window_strikes)
+        # Focus strikes within active window around ATM (anchored to opening session ATM to eliminate churn)
         atm_strike = round(spot_price / self.strike_step) * self.strike_step
-        min_k = atm_strike - (self.active_window_strikes * self.strike_step)
-        max_k = atm_strike + (self.active_window_strikes * self.strike_step)
+        if self.session_anchor_strike is None:
+            self.session_anchor_strike = atm_strike
+        elif abs(spot_price - self.session_anchor_strike) > (self.active_window_strikes * self.strike_step * 0.70):
+            # Dynamic re-anchor if spot drifts far outside the corridor
+            self.session_anchor_strike = atm_strike
+
+        min_k = self.session_anchor_strike - (self.active_window_strikes * self.strike_step)
+        max_k = self.session_anchor_strike + (self.active_window_strikes * self.strike_step)
 
         sorted_chain = sorted(
             [x for x in option_chain if min_k <= float(x.get("strike", 0.0)) <= max_k],
@@ -260,8 +284,10 @@ class MacroDEXEngine:
             ce = item.get("ce", {}) or {}
             pe = item.get("pe", {}) or {}
 
-            ce_oi = float(ce.get("oi", 0.0))
-            pe_oi = float(pe.get("oi", 0.0))
+            ce_oi_raw = float(ce.get("oi", 0.0))
+            pe_oi_raw = float(pe.get("oi", 0.0))
+            ce_shares = self.normalize_oi_shares(ce_oi_raw)
+            pe_shares = self.normalize_oi_shares(pe_oi_raw)
             ce_ltp = float(ce.get("ltp", 0.0))
             pe_ltp = float(pe.get("ltp", 0.0))
             iv = float(ce.get("iv", 0.0) or pe.get("iv", 0.0) or 14.0)
@@ -269,18 +295,18 @@ class MacroDEXEngine:
             ce_delta, pe_delta, gamma, _ = self.calculate_greeks(spot_price, k, iv, dte_days)
 
             # Pillar 1: Absolute Capital Deployed (₹ Crores)
-            # Call DEX = CE_OI * CE_Delta * Spot * LotSize / 1e7
-            # Put DEX = PE_OI * |PE_Delta| * Spot * LotSize / 1e7
-            call_dex = (ce_oi * ce_delta * spot_price * self.lot_size) / 1e7
-            put_dex = (pe_oi * abs(pe_delta) * spot_price * self.lot_size) / 1e7
+            # Call DEX = CE_Shares * CE_Delta * Spot / 1e7
+            # Put DEX = PE_Shares * |PE_Delta| * Spot / 1e7
+            call_dex = (ce_shares * ce_delta * spot_price) / 1e7
+            put_dex = (pe_shares * abs(pe_delta) * spot_price) / 1e7
             net_writer_dex = put_dex - call_dex
             cap_ratio = (put_dex / call_dex) if call_dex > 0.1 else (put_dex / 0.1)
 
             # Pillar 2: Active vs. Passive Delta Changes
             prev_m = prev_strikes.get(k)
             if prev_m:
-                d_ce_oi = ce_oi - prev_m.ce_oi
-                d_pe_oi = pe_oi - prev_m.pe_oi
+                d_ce_shares = ce_shares - prev_m.ce_oi  # prev_m.ce_oi stores normalized shares
+                d_pe_shares = pe_shares - prev_m.pe_oi
 
                 # Midpoint Delta for numerical stability
                 mid_ce_delta = (ce_delta + prev_m.ce_delta) / 2.0
@@ -288,20 +314,19 @@ class MacroDEXEngine:
                 mid_spot = (spot_price + self.prev_snapshot.spot_price) / 2.0
 
                 # Active Injection: Capital flow driven strictly by new contracts opened/closed
-                active_ce_dex = (d_ce_oi * mid_ce_delta * mid_spot * self.lot_size) / 1e7
-                active_pe_dex = (d_pe_oi * mid_pe_delta * mid_spot * self.lot_size) / 1e7
+                active_ce_dex = (d_ce_shares * mid_ce_delta * mid_spot) / 1e7
+                active_pe_dex = (d_pe_shares * mid_pe_delta * mid_spot) / 1e7
                 net_active_dex = active_pe_dex - active_ce_dex
 
                 # Passive Gamma Drift: Delta change driven strictly by Spot move dS (without new contracts)
-                # d(DEX_passive) = OI * Gamma * dS * Spot * LotSize / 1e7
                 mid_gamma = (gamma + prev_m.gamma) / 2.0
                 passive_drift = (
                     (prev_m.pe_oi * mid_gamma - prev_m.ce_oi * mid_gamma)
-                    * delta_spot * mid_spot * self.lot_size / 1e7
+                    * delta_spot * mid_spot / 1e7
                 )
             else:
-                d_ce_oi = 0.0
-                d_pe_oi = 0.0
+                d_ce_shares = 0.0
+                d_pe_shares = 0.0
                 active_ce_dex = 0.0
                 active_pe_dex = 0.0
                 net_active_dex = 0.0
@@ -309,8 +334,8 @@ class MacroDEXEngine:
 
             s_metric = StrikeMacroDEX(
                 strike=k,
-                ce_oi=ce_oi,
-                pe_oi=pe_oi,
+                ce_oi=ce_shares,
+                pe_oi=pe_shares,
                 ce_ltp=ce_ltp,
                 pe_ltp=pe_ltp,
                 ce_delta=round(ce_delta, 4),
@@ -321,8 +346,8 @@ class MacroDEXEngine:
                 put_dex_cr=round(put_dex, 2),
                 net_writer_dex_cr=round(net_writer_dex, 2),
                 strike_capital_ratio=round(cap_ratio, 2),
-                d_ce_oi=round(d_ce_oi, 0),
-                d_pe_oi=round(d_pe_oi, 0),
+                d_ce_oi=round(d_ce_shares, 0),
+                d_pe_oi=round(d_pe_shares, 0),
                 active_ce_dex_cr=round(active_ce_dex, 2),
                 active_pe_dex_cr=round(active_pe_dex, 2),
                 net_active_dex_cr=round(net_active_dex, 2),
@@ -342,12 +367,18 @@ class MacroDEXEngine:
         # Total delta change from previous snapshot
         delta_total_dex = (net_writer_dex_cr - self.prev_snapshot.net_writer_dex_cr) if self.prev_snapshot else 0.0
 
-        # Pillar 1 Fortresses: Max Put DEX below Spot & Max Call DEX above Spot
-        puts_below = {k: m.put_dex_cr for k, m in strike_metrics.items() if k <= spot_price + 10.0}
-        fortress_supp_k, fortress_supp_dex = max(puts_below.items(), key=lambda x: x[1]) if puts_below else (atm_strike - 100, 0.0)
+        # Pillar 1 Fortresses: Max Put OI below Spot & Max Call OI above Spot (Defensive Perimeters)
+        puts_below = {k: m.pe_oi for k, m in strike_metrics.items() if k <= spot_price + 10.0}
+        fortress_supp_k = max(puts_below.items(), key=lambda x: x[1])[0] if puts_below else (atm_strike - 100)
+        fortress_supp_dex = strike_metrics[fortress_supp_k].put_dex_cr if fortress_supp_k in strike_metrics else 0.0
 
-        calls_above = {k: m.call_dex_cr for k, m in strike_metrics.items() if k >= spot_price - 10.0}
-        fortress_res_k, fortress_res_dex = max(calls_above.items(), key=lambda x: x[1]) if calls_above else (atm_strike + 100, 0.0)
+        calls_above = {k: m.ce_oi for k, m in strike_metrics.items() if k >= spot_price - 10.0}
+        fortress_res_k = max(calls_above.items(), key=lambda x: x[1])[0] if calls_above else (atm_strike + 100)
+        fortress_res_dex = strike_metrics[fortress_res_k].call_dex_cr if fortress_res_k in strike_metrics else 0.0
+
+        # Relative Capital Imbalance Ratio in [-1.0, +1.0]
+        denom_tot = total_put_dex + total_call_dex
+        capital_imbalance_ratio = (total_put_dex - total_call_dex) / (denom_tot + 1e-4) if denom_tot > 0 else 0.0
 
         # ----------------------------------------------------------------------
         # Pillar 3: Absorption Elasticity Coefficient (E_Abs)
@@ -382,7 +413,8 @@ class MacroDEXEngine:
             net_writer_dex_cr=net_writer_dex_cr,
             dex_zscore=dex_z,
             active_injection_cr=net_active_injection_cr,
-            absorption_regime=regime
+            absorption_regime=regime,
+            capital_imbalance_ratio=capital_imbalance_ratio
         )
 
         # Telemetry summary
@@ -474,7 +506,8 @@ class MacroDEXEngine:
         net_writer_dex_cr: float,
         dex_zscore: float,
         active_injection_cr: float,
-        absorption_regime: str
+        absorption_regime: str,
+        capital_imbalance_ratio: float = 0.0
     ) -> str:
         """Determines the prevailing institutional macro stance for the session."""
         if absorption_regime in ("BULLISH_ABSORPTION", "TRUE_BULLISH_EXPANSION"):
@@ -482,10 +515,10 @@ class MacroDEXEngine:
         if absorption_regime in ("BEARISH_ABSORPTION", "TRUE_BEARISH_EXPANSION"):
             return "BEARISH"
 
-        # Statistical Welford Z-Score
-        if dex_zscore >= self.zscore_extreme or net_writer_dex_cr >= 15000.0:
+        # Statistical Welford Z-Score (active after >= 3 bars) or Relative Capital Imbalance (>67.5% dominance)
+        if dex_zscore >= self.zscore_extreme or capital_imbalance_ratio >= 0.35:
             return "BULLISH"
-        if dex_zscore <= -self.zscore_extreme or net_writer_dex_cr <= -15000.0:
+        if dex_zscore <= -self.zscore_extreme or capital_imbalance_ratio <= -0.35:
             return "BEARISH"
 
         return "NEUTRAL"

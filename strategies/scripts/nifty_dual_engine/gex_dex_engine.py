@@ -152,6 +152,18 @@ class GEXDEXExposureEngine:
         self.gex_stats.reset()
         self.history.clear()
 
+    def _normalize_oi_shares(self, oi_val: float) -> float:
+        """
+        Normalizes Open Interest to absolute underlying shares.
+        If OI is already in underlying shares (e.g. Dhan/NSE live feeds where OI is 10k - 10M), keeps it as is.
+        If OI is in contracts/lots (e.g. < 20,000 contracts), multiplies by lot_size.
+        """
+        if oi_val <= 0:
+            return 0.0
+        if oi_val >= 20000.0:
+            return oi_val
+        return oi_val * self.lot_size
+
     # --------------------------------------------------------------------------
     # 1. High-Performance Black-Scholes Analytical Greeks
     # --------------------------------------------------------------------------
@@ -326,21 +338,23 @@ class GEXDEXExposureEngine:
 
             ce_oi = float(ce.get("oi", 0.0))
             pe_oi = float(pe.get("oi", 0.0))
+            ce_shares = self._normalize_oi_shares(ce_oi)
+            pe_shares = self._normalize_oi_shares(pe_oi)
             ce_ltp = float(ce.get("ltp", 0.0))
             pe_ltp = float(pe.get("ltp", 0.0))
             iv = float(ce.get("iv", 0.0) or pe.get("iv", 0.0) or 13.5)
 
             call_delta, put_delta, gamma = self.calculate_greeks(spot_price, k, iv, dte_days)
 
-            # Raw DEX (in ₹ Crores: Contracts * Delta * Spot * LotSize / 10,000,000)
-            call_dex = (ce_oi * call_delta * spot_price * self.lot_size) / 1e7
-            put_dex = (pe_oi * put_delta * spot_price * self.lot_size) / 1e7
+            # Raw DEX (in ₹ Crores: Shares * Delta * Spot / 10,000,000)
+            call_dex = (ce_shares * call_delta * spot_price) / 1e7
+            put_dex = (pe_shares * put_delta * spot_price) / 1e7
             net_dex = call_dex + put_dex
 
             # Institutional Writer DEX (Indian Market Structure):
             # Put Writers are Bullish (+), Call Writers are Bearish (-)
-            pe_writer_exp = (pe_oi * abs(put_delta) * spot_price * self.lot_size) / 1e7
-            ce_writer_exp = (ce_oi * call_delta * spot_price * self.lot_size) / 1e7
+            pe_writer_exp = (pe_shares * abs(put_delta) * spot_price) / 1e7
+            ce_writer_exp = (ce_shares * call_delta * spot_price) / 1e7
             writer_dex = pe_writer_exp - ce_writer_exp
 
             # Relative Writer Bias in [-1.0, +1.0]
@@ -349,10 +363,10 @@ class GEXDEXExposureEngine:
             denom_writer = pe_writer_exp + ce_writer_exp
             rel_writer_bias = (pe_writer_exp - ce_writer_exp) / denom_writer if denom_writer > 0 else 0.0
 
-            # GEX (Rupee exposure per 1% move in ₹ Crores: Contracts * Gamma * Spot^2 * 0.01 * LotSize / 10,000,000)
-            spot_sq_1pct = (spot_price ** 2) * 0.01 * self.lot_size / 1e7
-            call_gex = ce_oi * gamma * spot_sq_1pct
-            put_gex = - (pe_oi * gamma * spot_sq_1pct)
+            # GEX (Rupee exposure per 1% move in ₹ Crores: Shares * Gamma * Spot^2 * 0.01 / 10,000,000)
+            spot_sq_1pct = (spot_price ** 2) * 0.01 / 1e7
+            call_gex = ce_shares * gamma * spot_sq_1pct
+            put_gex = - (pe_shares * gamma * spot_sq_1pct)
             net_gex = call_gex + put_gex
 
             # Relative GEX Bias in [-1.0, +1.0]
@@ -570,14 +584,16 @@ class GEXDEXExposureEngine:
         hourly_theta_pts = max(1.5, min(8.0, round((daily_theta_base / 365.0) / 6.25, 2)))
 
         # Rupee Exposures in ₹ Crores
-        pe_dex_cr = (pe_delta * pe_oi * spot_price * self.lot_size) / 1e7
-        ce_dex_cr = (ce_delta * ce_oi * spot_price * self.lot_size) / 1e7
+        pe_shares = self._normalize_oi_shares(pe_oi)
+        ce_shares = self._normalize_oi_shares(ce_oi)
+        pe_dex_cr = (pe_delta * pe_shares * spot_price) / 1e7
+        ce_dex_cr = (ce_delta * ce_shares * spot_price) / 1e7
         net_dex_cr = ce_dex_cr + pe_dex_cr
-        writer_dex_cr = (pe_oi * abs(pe_delta) - ce_oi * ce_delta) * spot_price * self.lot_size / 1e7
+        writer_dex_cr = (pe_shares * abs(pe_delta) - ce_shares * ce_delta) * spot_price / 1e7
 
         # GEX per 1% move
-        pe_gex_cr = (-gamma * pe_oi * (spot_price ** 2) * 0.01 * self.lot_size) / 1e7
-        ce_gex_cr = (gamma * ce_oi * (spot_price ** 2) * 0.01 * self.lot_size) / 1e7
+        pe_gex_cr = (-gamma * pe_shares * (spot_price ** 2) * 0.01) / 1e7
+        ce_gex_cr = (gamma * ce_shares * (spot_price ** 2) * 0.01) / 1e7
         net_gex_cr = ce_gex_cr + pe_gex_cr
         strike_pcr = round(pe_oi / max(ce_oi, 1.0), 2)
 
@@ -690,7 +706,8 @@ class GEXDEXExposureEngine:
         )
         curr_counter_delta = curr_pe_delta if is_support else curr_ce_delta
         curr_counter_oi = curr_pe_oi if is_support else curr_ce_oi
-        curr_counter_dex_cr = (curr_counter_delta * curr_counter_oi * current_spot * self.lot_size) / 1e7
+        curr_counter_shares = self._normalize_oi_shares(curr_counter_oi)
+        curr_counter_dex_cr = (curr_counter_delta * curr_counter_shares * current_spot) / 1e7
 
         past_counter_oi = anchor_snapshot.pe_oi if is_support else anchor_snapshot.ce_oi
         past_pro_oi = anchor_snapshot.ce_oi if is_support else anchor_snapshot.pe_oi
