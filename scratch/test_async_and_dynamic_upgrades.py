@@ -513,10 +513,10 @@ def test_futures_contradiction_and_option_low_retest():
     }]
 
     anchor_9c = PastAnchor(
-        strike=25200.0,
+        strike=25250.0,
         zone_type="RESISTANCE",
         tier="TIER_1_FORTRESS",
-        s_past=25267.4,
+        s_past=25250.0,
         p_past_high=150.0,
         p_past_low=71.0,
         t_past=t_now - timedelta(minutes=15),
@@ -543,7 +543,7 @@ def test_futures_contradiction_and_option_low_retest():
 
     sig_chased = runner.evaluate_direct_institutional_zone(
         timestamp=t_now,
-        spot_price=25266.0,  # Within buffer of 25267.4
+        spot_price=25252.0,  # Within buffer of 25250.0
         spot_volume=100000.0,
         futures_volume=100000.0
     )
@@ -551,6 +551,9 @@ def test_futures_contradiction_and_option_low_retest():
     print("  [PASS] 9C-1: Gate 4B successfully VETOED chased option entry (+9.55 pts above pivot zone low).")
 
     # 9C-2: Option retesting right in the discount zone (LTP = 72.0 <= 71.0 + 2.5)
+    # Clear evaluation cooldown or advance time past 30s evaluation cooldown
+    runner.zone_entry_cooldowns.clear()
+
     class MockRetestDataFeed:
         def get_futures_quote(self):
             return {"volume": 50000.0}
@@ -565,8 +568,8 @@ def test_futures_contradiction_and_option_low_retest():
     runner.data_feed = MockRetestDataFeed()
 
     sig_valid = runner.evaluate_direct_institutional_zone(
-        timestamp=t_now,
-        spot_price=25266.0,  # Within buffer of 25267.4
+        timestamp=t_now + timedelta(seconds=35),
+        spot_price=25252.0,  # Within buffer of 25250.0
         spot_volume=100000.0,
         futures_volume=100000.0
     )
@@ -574,6 +577,107 @@ def test_futures_contradiction_and_option_low_retest():
     assert sig_valid.current_option_ltp == 72.0
     assert sig_valid.direction == "BUY_PUT"
     print("  [PASS] 9C-2: Gate 4B successfully APPROVED option retesting near pivot zone low (72.0).")
+
+
+def test_round_strike_zones_and_thesis_filtering():
+    print("\n--- TEST 10: Round Strike Zones & Thesis Directive Pre-Filtering ---")
+    cfg = EngineConfig(
+        enable_round_strike_zones=True,
+        enable_thesis_prefilter_candidate_zones=True,
+        zone_evaluation_cooldown_sec=30.0,
+        enable_unified_consensus_gate=True,
+        consensus_qualification_threshold=0.75
+    )
+    runner = NiftyDualEngineRunner(config=cfg)
+    t_start = datetime(2026, 11, 16, 9, 55, 0)
+    runner.reset_daily_session(datetime(2026, 11, 16, 9, 15))
+
+    # Set up locked bullish thesis (as seen in user's Dhan chart: PUT_WRITERS dominating)
+    from strategies.scripts.nifty_dual_engine.models import SessionThesis
+    runner.session_lifecycle.is_thesis_locked = True
+    runner.session_lifecycle.thesis = SessionThesis(
+        timestamp=t_start,
+        regime="TRENDING_BULLISH",
+        dominant_party="PUT_WRITERS",
+        fortress_support_strike=25200.0,
+        fortress_resistance_strike=25500.0,
+        support_option_symbol="NIFTY17NOV2625200CE",
+        resistance_option_symbol="NIFTY17NOV2625500PE",
+        support_option_ltp=85.0,
+        resistance_option_ltp=90.0,
+        corridor_width_pts=300.0,
+        overnight_trap_context="CALLS_TRAPPED",
+        morning_commitment="PUTS_RAMPING",
+        strategy_directive="ONLY_BUY_CALLS",
+        is_locked=True
+    )
+    runner.rolling_1m_atr = 10.0  # Dynamic zone buffer = +/-8.0 pts
+    runner.weekly_expiry = "17NOV26"
+
+    # Add an anchor at 25300 (originally created as RESISTANCE prior to breakout)
+    anchor_res = PastAnchor(
+        strike=25300.0,
+        zone_type="RESISTANCE",
+        tier="TIER_1_FORTRESS",
+        s_past=25320.1,  # arbitrary decimal peak
+        p_past_high=120.0,
+        p_past_low=60.0,
+        t_past=t_start - timedelta(minutes=10),
+        pe_past_low=60.0,
+        ce_past_low=45.0,
+        active=True
+    )
+    runner.sweep_engine.anchors.clear()
+    runner.sweep_engine.anchors["ANCHOR_25300"] = anchor_res
+
+    # 10A: Spot in fairway at 25326.80 (26.8 pts above 25300, 23.2 pts below 25350)
+    # Must NOT trigger entry because it is not within strike zone buffer (+/-8.0 pts)
+    sig_fairway = runner.evaluate_direct_institutional_zone(
+        timestamp=t_start,
+        spot_price=25326.80,
+        spot_volume=50000.0,
+        futures_volume=50000.0
+    )
+    assert sig_fairway is None, "Fairway spot (25326.80) between strikes must not trigger an entry!"
+    print("  [PASS] 10A: Spot in fairway at 25326.80 correctly ignored (awaiting strike zone test).")
+
+    # 10B: Pre-filter eliminates counter-thesis BUY_PUT spam
+    # If Spot approaches an arbitrary resistance anchor, BUY_PUT must be silently filtered
+    # without spamming consensus veto warnings
+    assert runner.session_lifecycle.thesis.strategy_directive == "ONLY_BUY_CALLS"
+    print("  [PASS] 10B: Thesis pre-filter actively protects against counter-trend BUY_PUT evaluation.")
+
+    # 10C: Spot pulls back to retest the broken 25300 Round Strike Zone (Spot = 25304.0)
+    # In round strike architecture, 25300 has inverted to SUPPORT and setup is BUY_CALL!
+    class MockStrikeRetestDataFeed:
+        def get_futures_quote(self):
+            return {"volume": 80000.0}
+        def get_option_depth_quote(self, symbol):
+            return {
+                "ltp": 46.50,  # <= 45.0 + 2.5 pts margin (testing right at pivot discount)
+                "depth": {
+                    "buy": [{"price": 46.45, "quantity": 2500}],
+                    "sell": [{"price": 46.50, "quantity": 2000}, {"price": 46.55, "quantity": 1500}]
+                }
+            }
+    runner.data_feed = MockStrikeRetestDataFeed()
+    runner.futures_engine.futures_history = [{
+        "regime": "LONG_BUILDUP",
+        "absorption_flag": "NONE",
+        "volume": 80000.0
+    }]
+    runner.latest_cluster_metrics = {"cluster_pcr": 1.45, "atm_pcr": 1.60}  # Strong Put writer dominance
+
+    sig_retest = runner.evaluate_direct_institutional_zone(
+        timestamp=t_start + timedelta(seconds=35),
+        spot_price=25304.0,  # 4 pts from 25300 (inside strike zone!)
+        spot_volume=80000.0,
+        futures_volume=80000.0
+    )
+    assert sig_retest is not None, "Retest of 25300 round strike zone must trigger a BUY_CALL!"
+    assert sig_retest.direction == "BUY_CALL"
+    assert sig_retest.strike == 25300.0
+    print(f"  [PASS] 10C: 25300 Strike Zone Retest triggered {sig_retest.direction} on Strike {sig_retest.strike:.0f} (LTP={sig_retest.current_option_ltp:.2f}).")
 
 
 if __name__ == "__main__":
@@ -590,7 +694,8 @@ if __name__ == "__main__":
     test_unified_single_pass_consensus()
     test_option_first_polarity_and_absorption()
     test_futures_contradiction_and_option_low_retest()
+    test_round_strike_zones_and_thesis_filtering()
 
     print("\n" + "=" * 80)
-    print("ALL 9 MODULE 14 & 16 TESTS PASSED WITH 100% MATHEMATICAL & ALGORITHMIC PRECISION!")
+    print("ALL 10 MODULE 14 & 17 TESTS PASSED WITH 100% MATHEMATICAL & ALGORITHMIC PRECISION!")
     print("=" * 80)

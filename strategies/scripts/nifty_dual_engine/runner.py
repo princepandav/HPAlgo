@@ -951,24 +951,65 @@ class NiftyDualEngineRunner:
 
         # Dynamic zone buffer scaled with 1m Spot ATR
         zone_buffer = self.get_dynamic_zone_buffer()
+        use_round_strikes = getattr(self.config, "enable_round_strike_zones", True)
+        eval_cooldown_sec = getattr(self.config, "zone_evaluation_cooldown_sec", 30.0)
+
+        # Helper to check if a trade direction aligns with the locked session thesis
+        def is_dir_thesis_allowed(direction_str: str) -> bool:
+            if not getattr(self.config, "enable_thesis_prefilter_candidate_zones", True):
+                return True
+            if self.session_lifecycle.is_thesis_locked and self.session_lifecycle.thesis:
+                allowed, _ = self.session_lifecycle.is_trade_allowed_by_thesis(direction_str)
+                return allowed
+            return True
+
+        # Helper to check zone evaluation cooldown (throttles repetitive 250ms tick logging)
+        def is_zone_on_cooldown(z_key: str) -> bool:
+            last_t = self.zone_entry_cooldowns.get(z_key)
+            if last_t is None:
+                return False
+            return (timestamp - last_t).total_seconds() < eval_cooldown_sec
 
         # 2. Discover Candidate Institutional Fortress Zones
         candidate_zones: List[Dict[str, Any]] = []
 
-        # 2A. Active 3M Swing Anchors
+        # 2A. Active 3M Swing Anchors (Aligned to Round Strike Numbers)
         for anchor in self.sweep_engine.anchors.values():
             if not anchor.active:
                 continue
-            dist = spot_price - anchor.s_past
+
+            # In Nifty, institutional liquidity & hedging operate at round strike numbers (multiples of strike_step)
+            strike_lvl = float(anchor.strike) if use_round_strikes else anchor.s_past
+            dist = spot_price - strike_lvl
+
             if abs(dist) <= zone_buffer:
+                zone_type = anchor.zone_type
+                # Role reversal: If Spot decisively trades above a resistance strike, it inverts to Support floor
+                if use_round_strikes:
+                    if spot_price >= (strike_lvl + 15.0) and zone_type == "RESISTANCE":
+                        zone_type = "SUPPORT"
+                    elif spot_price <= (strike_lvl - 15.0) and zone_type == "SUPPORT":
+                        zone_type = "RESISTANCE"
+
+                opt_type = "CE" if zone_type == "SUPPORT" else "PE"
+                direction = "BUY_CALL" if opt_type == "CE" else "BUY_PUT"
+
+                # Pre-filter against thesis directive (never log/evaluate BUY_PUT when thesis is ONLY_BUY_CALLS)
+                if not is_dir_thesis_allowed(direction):
+                    continue
+
+                zone_key = f"ANCHOR_{zone_type}_{int(strike_lvl)}"
+                if is_zone_on_cooldown(zone_key):
+                    continue
+
                 src_label = "ABSORPTION_REVERSAL" if anchor.is_absorption_reversal_active else "3M_ANCHOR"
                 candidate_zones.append({
                     "source": src_label,
-                    "zone_type": anchor.zone_type,  # "SUPPORT" or "RESISTANCE"
-                    "level": anchor.s_past,
+                    "zone_type": zone_type,
+                    "level": strike_lvl,
                     "dist": dist,
                     "anchor": anchor,
-                    "key": f"ANCHOR_{anchor.zone_type}_{int(anchor.strike)}"
+                    "key": zone_key
                 })
 
         # 2B. Session Thesis Fortress Boundaries (Support & Resistance)
@@ -977,31 +1018,68 @@ class NiftyDualEngineRunner:
             # Support Fortress
             supp_dist = spot_price - thesis.fortress_support_strike
             if abs(supp_dist) <= zone_buffer:
-                supp_key = f"THESIS_SUPPORT_{int(thesis.fortress_support_strike)}"
-                last_t = self.zone_entry_cooldowns.get(supp_key)
-                if last_t is None or (timestamp - last_t).total_seconds() >= 300:
-                    candidate_zones.append({
-                        "source": "SESSION_THESIS",
-                        "zone_type": "SUPPORT",
-                        "level": thesis.fortress_support_strike,
-                        "dist": supp_dist,
-                        "anchor": None,
-                        "key": supp_key
-                    })
+                if is_dir_thesis_allowed("BUY_CALL"):
+                    supp_key = f"THESIS_SUPPORT_{int(thesis.fortress_support_strike)}"
+                    if not is_zone_on_cooldown(supp_key):
+                        candidate_zones.append({
+                            "source": "SESSION_THESIS",
+                            "zone_type": "SUPPORT",
+                            "level": thesis.fortress_support_strike,
+                            "dist": supp_dist,
+                            "anchor": None,
+                            "key": supp_key
+                        })
             # Resistance Fortress
             res_dist = spot_price - thesis.fortress_resistance_strike
             if abs(res_dist) <= zone_buffer:
-                res_key = f"THESIS_RESISTANCE_{int(thesis.fortress_resistance_strike)}"
-                last_t = self.zone_entry_cooldowns.get(res_key)
-                if last_t is None or (timestamp - last_t).total_seconds() >= 300:
-                    candidate_zones.append({
-                        "source": "SESSION_THESIS",
-                        "zone_type": "RESISTANCE",
-                        "level": thesis.fortress_resistance_strike,
-                        "dist": res_dist,
-                        "anchor": None,
-                        "key": res_key
-                    })
+                if is_dir_thesis_allowed("BUY_PUT"):
+                    res_key = f"THESIS_RESISTANCE_{int(thesis.fortress_resistance_strike)}"
+                    if not is_zone_on_cooldown(res_key):
+                        candidate_zones.append({
+                            "source": "SESSION_THESIS",
+                            "zone_type": "RESISTANCE",
+                            "level": thesis.fortress_resistance_strike,
+                            "dist": res_dist,
+                            "anchor": None,
+                            "key": res_key
+                        })
+
+        # 2C. Dynamic Round Strike Retest Zones (Strike-to-Strike Trend Expansion)
+        # Nifty moves between 50-point round strike corridors. In a locked trend, any round strike
+        # retested in alignment with thesis direction acts as an institutional liquidity zone.
+        if use_round_strikes and self.session_lifecycle.is_thesis_locked and self.session_lifecycle.thesis:
+            directive = self.session_lifecycle.thesis.strategy_directive
+            step = getattr(self.config, "strike_step", 50.0)
+            near_strike = round(spot_price / step) * step
+            strike_dist = spot_price - near_strike
+
+            if abs(strike_dist) <= zone_buffer:
+                # If Bullish trend: retesting strike from above (spot >= near_strike - 4.0) acts as Support
+                if "CALL" in directive and strike_dist >= -4.0:
+                    dyn_key = f"DYNAMIC_STRIKE_SUPPORT_{int(near_strike)}"
+                    already_covered = any(int(c["level"]) == int(near_strike) and c["zone_type"] == "SUPPORT" for c in candidate_zones)
+                    if not already_covered and not is_zone_on_cooldown(dyn_key):
+                        candidate_zones.append({
+                            "source": "DYNAMIC_ROUND_STRIKE",
+                            "zone_type": "SUPPORT",
+                            "level": near_strike,
+                            "dist": strike_dist,
+                            "anchor": None,
+                            "key": dyn_key
+                        })
+                # If Bearish trend: retesting strike from below (spot <= near_strike + 4.0) acts as Resistance
+                elif "PUT" in directive and strike_dist <= 4.0:
+                    dyn_key = f"DYNAMIC_STRIKE_RESISTANCE_{int(near_strike)}"
+                    already_covered = any(int(c["level"]) == int(near_strike) and c["zone_type"] == "RESISTANCE" for c in candidate_zones)
+                    if not already_covered and not is_zone_on_cooldown(dyn_key):
+                        candidate_zones.append({
+                            "source": "DYNAMIC_ROUND_STRIKE",
+                            "zone_type": "RESISTANCE",
+                            "level": near_strike,
+                            "dist": strike_dist,
+                            "anchor": None,
+                            "key": dyn_key
+                        })
 
         if not candidate_zones:
             return None
@@ -1025,6 +1103,9 @@ class NiftyDualEngineRunner:
             zone_level = cand["level"]
             zone_key = cand["key"]
             anchor = cand.get("anchor")
+
+            # Record evaluation timestamp to enforce 30s cooldown and eliminate 250ms tick log storms
+            self.zone_entry_cooldowns[zone_key] = timestamp
 
             # Telemetry announcement: Spot entered fortress zone
             logger.info("=" * 75)
@@ -1185,6 +1266,9 @@ class NiftyDualEngineRunner:
             # ------------------------------------------------------------------
             zone_opt_low = 0.0
             if getattr(self.config, "enable_option_zone_low_retest_gate", True):
+                if not anchor:
+                    anchor = next((a for a in self.sweep_engine.anchors.values() if a.strike == zone_level and a.active), None)
+
                 if anchor:
                     if option_type == "CE":
                         zone_opt_low = anchor.ce_past_low if anchor.ce_past_low > 0.0 else anchor.p_past_low
@@ -1192,7 +1276,7 @@ class NiftyDualEngineRunner:
                         zone_opt_low = anchor.pe_past_low if anchor.pe_past_low > 0.0 else anchor.p_past_low
                     if zone_opt_low <= 0.0:
                         zone_opt_low = anchor.opt_ltp_at_pivot
-                elif cand["source"] == "SESSION_THESIS" and self.session_lifecycle.thesis:
+                elif cand["source"] in ("SESSION_THESIS", "DYNAMIC_ROUND_STRIKE") and self.session_lifecycle.thesis:
                     thesis = self.session_lifecycle.thesis
                     if option_type == "CE" and thesis.support_option_ltp > 0.0:
                         zone_opt_low = thesis.support_option_ltp

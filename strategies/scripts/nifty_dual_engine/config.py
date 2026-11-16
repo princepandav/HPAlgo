@@ -224,6 +224,11 @@ class EngineConfig:
     enable_option_zone_low_retest_gate: bool = True   # Option must trade at or near its zone low created at pivot
     option_zone_low_max_margin_pts: float = 2.5       # Maximum allowable distance above zone low to prevent chasing
 
+    # Module 14D: Round Strike Zone & Thesis Trend Expansion Architecture
+    enable_round_strike_zones: bool = True            # Align institutional fortress zones to round strike numbers (multiples of strike_step)
+    enable_thesis_prefilter_candidate_zones: bool = True # Discard counter-thesis zones at discovery (no BUY_PUT in ONLY_BUY_CALLS)
+    zone_evaluation_cooldown_sec: float = 30.0        # Cooldown after evaluating a candidate zone to prevent 250ms tick log spam
+
     # --------------------------------------------------------------------------
     # Module 15: Broker Rate Limiting & High-Performance Data Feed Caching
     # --------------------------------------------------------------------------
