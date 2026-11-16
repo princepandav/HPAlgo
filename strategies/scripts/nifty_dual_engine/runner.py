@@ -724,11 +724,43 @@ class NiftyDualEngineRunner:
                         telemetry_summary="Hard Veto: Macro DEX Bullish Divergence (Bear Trap)"
                     )
 
-        # 1. Sub-Score: Futures Price-OI Compass (Weight 0.25)
+        # Resolve Futures Regime & Order Flow Telemetry
         recent_regimes = self.futures_engine.get_recent_regimes(1)
         curr_fut_regime = recent_regimes[0] if recent_regimes else "NEUTRAL"
         abs_flag = self.futures_engine.futures_history[-1].get("absorption_flag", "NONE") if self.futures_engine.futures_history else "NONE"
 
+        # Check Hard Veto 4: Direct Futures Regime Contradiction
+        if getattr(self.config, "enable_futures_hard_contradiction_veto", True):
+            if zone_type == "SUPPORT" and curr_fut_regime == "SHORT_BUILDUP" and abs_flag != "BULLISH_ABSORPTION":
+                return InstitutionalConsensusVerdict(
+                    approved=False,
+                    direction=direction,
+                    consensus_score=0.0,
+                    conviction_tier="REJECTED",
+                    futures_score=0.10,
+                    cluster_score=0.0,
+                    thesis_score=0.0,
+                    gex_score=0.0,
+                    macro_dex_score=0.0,
+                    hard_veto_reason=f"Futures Direct Contradiction: Collapsing Floor under aggressive {curr_fut_regime} without BULLISH_ABSORPTION. CALL buy vetoed.",
+                    telemetry_summary=f"Hard Veto: Futures {curr_fut_regime} Contradiction"
+                )
+            elif zone_type == "RESISTANCE" and curr_fut_regime == "LONG_BUILDUP" and abs_flag != "BEARISH_ABSORPTION":
+                return InstitutionalConsensusVerdict(
+                    approved=False,
+                    direction=direction,
+                    consensus_score=0.0,
+                    conviction_tier="REJECTED",
+                    futures_score=0.10,
+                    cluster_score=0.0,
+                    thesis_score=0.0,
+                    gex_score=0.0,
+                    macro_dex_score=0.0,
+                    hard_veto_reason=f"Futures Direct Contradiction: Expanding Ceiling under aggressive {curr_fut_regime} without BEARISH_ABSORPTION. PUT buy vetoed.",
+                    telemetry_summary=f"Hard Veto: Futures {curr_fut_regime} Contradiction"
+                )
+
+        # 1. Sub-Score: Futures Price-OI Compass (Weight 0.25)
         w_fut = 0.25
         if zone_type == "SUPPORT":
             if curr_fut_regime in ("LONG_BUILDUP", "SHORT_COVERING"):
@@ -842,10 +874,11 @@ class NiftyDualEngineRunner:
         )
         total_consensus = round(total_consensus, 4)
 
-        thresh = getattr(self.config, "consensus_qualification_threshold", 0.60)
+        thresh = getattr(self.config, "consensus_qualification_threshold", 0.75)
+        high_thresh = getattr(self.config, "high_conviction_consensus_threshold", 0.80)
         approved = (total_consensus >= thresh)
 
-        if total_consensus >= 0.75:
+        if total_consensus >= high_thresh:
             conviction_tier = "HIGH_CONVICTION"
         elif approved:
             conviction_tier = "NORMAL_CONVICTION"
@@ -910,6 +943,10 @@ class NiftyDualEngineRunner:
 
         # Cannot enter if already managing an active position
         if self.active_position and self.active_position.active:
+            return None
+
+        # Pre-Thesis Lock Gate: Prohibit entries before the 09:30-09:33 institutional thesis is locked
+        if getattr(self.config, "require_thesis_lock_for_entry", True) and not self.session_lifecycle.is_thesis_locked:
             return None
 
         # Dynamic zone buffer scaled with 1m Spot ATR
@@ -1140,6 +1177,43 @@ class NiftyDualEngineRunner:
                 continue
 
             # ------------------------------------------------------------------
+            # Gate 4B: Option Zone Low Retest & Liquidity Absorption Gatekeeper
+            # Foundational Law: When entering at an institutional fortress zone,
+            # the option price MUST be trading at or near the swing low printed
+            # when that zone formed (or below it in institutional discount).
+            # Never chase an option that has expanded > max_margin_pts above its zone low.
+            # ------------------------------------------------------------------
+            zone_opt_low = 0.0
+            if getattr(self.config, "enable_option_zone_low_retest_gate", True):
+                if anchor:
+                    if option_type == "CE":
+                        zone_opt_low = anchor.ce_past_low if anchor.ce_past_low > 0.0 else anchor.p_past_low
+                    else:
+                        zone_opt_low = anchor.pe_past_low if anchor.pe_past_low > 0.0 else anchor.p_past_low
+                    if zone_opt_low <= 0.0:
+                        zone_opt_low = anchor.opt_ltp_at_pivot
+                elif cand["source"] == "SESSION_THESIS" and self.session_lifecycle.thesis:
+                    thesis = self.session_lifecycle.thesis
+                    if option_type == "CE" and thesis.support_option_ltp > 0.0:
+                        zone_opt_low = thesis.support_option_ltp
+                    elif option_type == "PE" and thesis.resistance_option_ltp > 0.0:
+                        zone_opt_low = thesis.resistance_option_ltp
+
+                if zone_opt_low > 0.0:
+                    max_margin_pts = getattr(self.config, "option_zone_low_max_margin_pts", 2.5)
+                    if anchor and anchor.is_absorption_reversal_active:
+                        max_margin_pts = max(max_margin_pts, 5.0)
+
+                    if depth_profile.ltp > (zone_opt_low + max_margin_pts):
+                        opt_expansion = depth_profile.ltp - zone_opt_low
+                        logger.warning(
+                            f"[GATE 4B VETO: OPTION ZONE RETEST] {target_symbol} chase vetoed: Current LTP ({depth_profile.ltp:.2f}) "
+                            f"has expanded +{opt_expansion:.2f} pts above Zone Pivot Low ({zone_opt_low:.2f}) "
+                            f"(Allowed Max Margin: +{max_margin_pts:.1f} pts). Never chase an expanded option away from its zone low."
+                        )
+                        continue
+
+            # ------------------------------------------------------------------
             # All Gates Passed: Risk Clamping & Pure 1:3 Target Sizing
             # ------------------------------------------------------------------
             dist_pts = max(5.0, abs(spot_price - zone_level))
@@ -1177,7 +1251,8 @@ class NiftyDualEngineRunner:
                 f"  [PASS] Cluster Dominance Status   : PASS (Cluster PCR={self.latest_cluster_metrics.get('cluster_pcr', 1.0):.2f})\n"
                 f"  [PASS] Session Thesis Alignment   : PASS (Directive={directive_str})\n"
                 f"  [PASS] GEX / DEX Exposure Check   : PASS (Spot {spot_price:.1f} vs Flip {flip_val:.1f} | Conviction={p_conv:.1%})\n"
-                f"  [PASS] L2 Microstructure Gate     : PASS (Spread={depth_profile.spread:.2f} pts, Imb={depth_profile.depth_imbalance:+.1%}, Top2Ask={depth_profile.top2_ask_qty:,.0f} qty, Slip={depth_profile.estimated_slippage_pts:.2f} pts)"
+                f"  [PASS] L2 Microstructure Gate     : PASS (Spread={depth_profile.spread:.2f} pts, Imb={depth_profile.depth_imbalance:+.1%}, Top2Ask={depth_profile.top2_ask_qty:,.0f} qty, Slip={depth_profile.estimated_slippage_pts:.2f} pts)\n"
+                f"  [PASS] Option Zone Low Retest Gate: PASS (LTP={depth_profile.ltp:.2f} <= Low={zone_opt_low:.2f} + Margin)"
             )
             logger.info("=" * 75)
 

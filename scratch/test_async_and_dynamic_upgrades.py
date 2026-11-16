@@ -437,6 +437,145 @@ def test_option_first_polarity_and_absorption():
     print(f"  [PASS] 8D: True Breakout Confirmed! Candle 2 held at 155.0 > 150.0: Support flipped to RESISTANCE.")
 
 
+def test_futures_contradiction_and_option_low_retest():
+    print("\n--- TEST 9: Futures Hard Veto, Pre-Thesis Gate & Option Zone Low Retest (Gate 4B) ---")
+    cfg = EngineConfig(
+        enable_unified_consensus_gate=True,
+        enable_futures_hard_contradiction_veto=True,
+        require_thesis_lock_for_entry=True,
+        enable_option_zone_low_retest_gate=True,
+        option_zone_low_max_margin_pts=2.5,
+        consensus_qualification_threshold=0.75,
+        high_conviction_consensus_threshold=0.80
+    )
+    runner = NiftyDualEngineRunner(config=cfg)
+    t_now = datetime(2026, 11, 16, 9, 30, 26)
+    runner.reset_daily_session(datetime(2026, 11, 16, 9, 15))
+
+    # -------------------------------------------------------------------------
+    # 9A: Futures Direct Contradiction Hard Veto
+    # Target setup: RESISTANCE Fortress (BUY_PUT).
+    # Futures state: LONG_BUILDUP with no absorption.
+    # -------------------------------------------------------------------------
+    runner.futures_engine.futures_history = [{
+        "regime": "LONG_BUILDUP",
+        "absorption_flag": "NONE",
+        "volume": 50000.0
+    }]
+    runner.latest_cluster_metrics = {"cluster_pcr": 0.40, "atm_pcr": 0.30}
+
+    verdict_veto = runner.evaluate_institutional_consensus("RESISTANCE", spot_price=25253.55)
+    assert verdict_veto.approved is False
+    assert "Futures Direct Contradiction" in verdict_veto.hard_veto_reason
+    assert "LONG_BUILDUP" in verdict_veto.hard_veto_reason
+    print("  [PASS] 9A: Futures Direct Contradiction Hard Veto correctly blocked BUY_PUT into LONG_BUILDUP.")
+
+    # 9A-2: Futures SHORT_BUILDUP blocks BUY_CALL into SUPPORT
+    runner.futures_engine.futures_history = [{
+        "regime": "SHORT_BUILDUP",
+        "absorption_flag": "NONE",
+        "volume": 50000.0
+    }]
+    verdict_call_veto = runner.evaluate_institutional_consensus("SUPPORT", spot_price=25200.0)
+    assert verdict_call_veto.approved is False
+    assert "Futures Direct Contradiction" in verdict_call_veto.hard_veto_reason
+    assert "SHORT_BUILDUP" in verdict_call_veto.hard_veto_reason
+    print("  [PASS] 9A-2: Futures Direct Contradiction Hard Veto correctly blocked BUY_CALL into SHORT_BUILDUP.")
+
+    # -------------------------------------------------------------------------
+    # 9B: Pre-Thesis Lock Gatekeeper
+    # Ensure no trades are taken before 09:30 thesis lock
+    # -------------------------------------------------------------------------
+    runner.session_lifecycle.is_thesis_locked = False
+    sig_before_lock = runner.evaluate_direct_institutional_zone(
+        timestamp=t_now,
+        spot_price=25267.0,
+        spot_volume=100000.0,
+        futures_volume=100000.0
+    )
+    assert sig_before_lock is None, "Trades must be prohibited before 09:30 institutional thesis lock!"
+    print("  [PASS] 9B: Pre-Thesis Lock Gate successfully paused entries awaiting 09:30 thesis lock.")
+
+    # -------------------------------------------------------------------------
+    # 9C: Gate 4B Option Zone Low Retest & Liquidity Absorption Check
+    # Scenario: Anchor resistance at 25267.4. At pivot formation, PE low was 71.0.
+    # Current Spot is 25266.0 (within buffer), but PE LTP has expanded to 80.55 (+9.55 pts > 2.5 pts margin).
+    # -------------------------------------------------------------------------
+    runner.session_lifecycle.is_thesis_locked = True
+    runner.session_lifecycle.thesis = None  # Neutral thesis baseline
+    runner.weekly_expiry = "17NOV26"
+    runner.rolling_1m_atr = 20.0  # Dynamic buffer +/- 12.0 pts
+    runner.latest_cluster_metrics = {"cluster_pcr": 0.50, "atm_pcr": 0.40}  # Strong Call writer resistance
+    runner.futures_engine.futures_history = [{
+        "regime": "SHORT_BUILDUP",
+        "absorption_flag": "BEARISH_ABSORPTION",
+        "volume": 50000.0
+    }]
+
+    anchor_9c = PastAnchor(
+        strike=25200.0,
+        zone_type="RESISTANCE",
+        tier="TIER_1_FORTRESS",
+        s_past=25267.4,
+        p_past_high=150.0,
+        p_past_low=71.0,
+        t_past=t_now - timedelta(minutes=15),
+        pe_past_low=71.0,
+        pe_past_high=150.0,
+        active=True
+    )
+    runner.sweep_engine.anchors.clear()
+    runner.sweep_engine.anchors["ANCHOR_9C"] = anchor_9c
+
+    # Mock high-priced chased depth quote (80.55 > 71.0 + 2.5)
+    class MockChasedDataFeed:
+        def get_futures_quote(self):
+            return {"volume": 50000.0}
+        def get_option_depth_quote(self, symbol):
+            return {
+                "ltp": 80.55,
+                "depth": {
+                    "buy": [{"price": 80.50, "quantity": 1000}],
+                    "sell": [{"price": 80.55, "quantity": 1000}, {"price": 80.60, "quantity": 1500}]
+                }
+            }
+    runner.data_feed = MockChasedDataFeed()
+
+    sig_chased = runner.evaluate_direct_institutional_zone(
+        timestamp=t_now,
+        spot_price=25266.0,  # Within buffer of 25267.4
+        spot_volume=100000.0,
+        futures_volume=100000.0
+    )
+    assert sig_chased is None, "Chased option (+9.55 pts above zone low) must be VETOED by Gate 4B!"
+    print("  [PASS] 9C-1: Gate 4B successfully VETOED chased option entry (+9.55 pts above pivot zone low).")
+
+    # 9C-2: Option retesting right in the discount zone (LTP = 72.0 <= 71.0 + 2.5)
+    class MockRetestDataFeed:
+        def get_futures_quote(self):
+            return {"volume": 50000.0}
+        def get_option_depth_quote(self, symbol):
+            return {
+                "ltp": 72.0,
+                "depth": {
+                    "buy": [{"price": 71.95, "quantity": 1000}],
+                    "sell": [{"price": 72.00, "quantity": 1000}, {"price": 72.05, "quantity": 1500}]
+                }
+            }
+    runner.data_feed = MockRetestDataFeed()
+
+    sig_valid = runner.evaluate_direct_institutional_zone(
+        timestamp=t_now,
+        spot_price=25266.0,  # Within buffer of 25267.4
+        spot_volume=100000.0,
+        futures_volume=100000.0
+    )
+    assert sig_valid is not None, "Option retesting at pivot low (72.0 <= 71.0 + 2.5) must be APPROVED!"
+    assert sig_valid.current_option_ltp == 72.0
+    assert sig_valid.direction == "BUY_PUT"
+    print("  [PASS] 9C-2: Gate 4B successfully APPROVED option retesting near pivot zone low (72.0).")
+
+
 if __name__ == "__main__":
     print("=" * 80)
     print("RUNNING MODULE 14: ASYNC DECOUPLING & DYNAMIC QUANTITATIVE UPGRADES TEST")
@@ -450,7 +589,8 @@ if __name__ == "__main__":
     test_polarity_inversion_and_pruning()
     test_unified_single_pass_consensus()
     test_option_first_polarity_and_absorption()
+    test_futures_contradiction_and_option_low_retest()
 
     print("\n" + "=" * 80)
-    print("ALL 8 MODULE 14 TESTS PASSED WITH 100% MATHEMATICAL & ALGORITHMIC PRECISION!")
+    print("ALL 9 MODULE 14 & 16 TESTS PASSED WITH 100% MATHEMATICAL & ALGORITHMIC PRECISION!")
     print("=" * 80)

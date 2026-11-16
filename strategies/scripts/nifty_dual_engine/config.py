@@ -208,14 +208,21 @@ class EngineConfig:
     anchor_max_age_mins: int = 90                # Prune anchors older than 90 mins if breached
     enable_polarity_inversion: bool = True       # Inverts broken support to resistance and vice-versa
     polarity_break_threshold_pts: float = 20.0   # Penetration distance required to flip anchor polarity
-    enable_unified_consensus_gate: bool = True   # Single-Pass Institutional Consensus Gatekeeper (>= 60%)
-    consensus_qualification_threshold: float = 0.60 # Minimum 60% consensus to qualify trade entry
+    enable_unified_consensus_gate: bool = True   # Single-Pass Institutional Consensus Gatekeeper (>= 75%)
+    consensus_qualification_threshold: float = 0.75 # Minimum 75% consensus to qualify trade entry (User required: >= 75-80%)
+    high_conviction_consensus_threshold: float = 0.80 # 80%+ consensus triggers High Conviction tier
+    enable_futures_hard_contradiction_veto: bool = True # Hard veto: Never buy Put on LONG_BUILDUP, never buy Call on SHORT_BUILDUP
+    require_thesis_lock_for_entry: bool = True    # Prohibit pre-09:30 trade execution until Institutional Thesis is locked
 
     # Module 14B: Option-First Polarity Inversion & Institutional Absorption Engine
     enable_option_confirmed_polarity: bool = True     # Require option breakout & zero absorption for polarity inversion
     polarity_option_break_margin_pts: float = 1.0     # Breakout option must exceed past high by >= 1.0 pt
     max_consolidation_bars_for_absorption: int = 2    # Consolidating near past high for >= 2 bars signals absorption
     enable_absorption_reversal_setups: bool = True     # Flag absorption failure at past high as a high-probability reversal setup
+
+    # Module 14C: Option Zone Low Retest & Liquidity Absorption Gate
+    enable_option_zone_low_retest_gate: bool = True   # Option must trade at or near its zone low created at pivot
+    option_zone_low_max_margin_pts: float = 2.5       # Maximum allowable distance above zone low to prevent chasing
 
     # --------------------------------------------------------------------------
     # Module 15: Broker Rate Limiting & High-Performance Data Feed Caching
