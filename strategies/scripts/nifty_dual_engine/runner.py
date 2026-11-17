@@ -49,7 +49,10 @@ try:
         SessionThesis,
         OptionDepthProfile,
         StrategicRegimeSnapshot,
-        InstitutionalConsensusVerdict
+        InstitutionalConsensusVerdict,
+        StrikeProfile,
+        StrikeMatrixSnapshot,
+        OptionRejectionVerdict
     )
     from .futures_engine import FuturesPriceOIEngine
     from .fuel_engine import ConsolidationFuelEngine
@@ -62,6 +65,7 @@ try:
     from .session_lifecycle import SessionLifecycleEngine
     from .option_depth_engine import OptionDepthMicrostructureEngine
     from .dex_macro_engine import MacroDEXEngine, MacroDEXSnapshot
+    from .strike_matrix_engine import StrikeMatrixEngine
 except ImportError:
     from config import EngineConfig
     from models import (
@@ -76,7 +80,10 @@ except ImportError:
         SessionThesis,
         OptionDepthProfile,
         StrategicRegimeSnapshot,
-        InstitutionalConsensusVerdict
+        InstitutionalConsensusVerdict,
+        StrikeProfile,
+        StrikeMatrixSnapshot,
+        OptionRejectionVerdict
     )
     from futures_engine import FuturesPriceOIEngine
     from fuel_engine import ConsolidationFuelEngine
@@ -89,6 +96,7 @@ except ImportError:
     from session_lifecycle import SessionLifecycleEngine
     from option_depth_engine import OptionDepthMicrostructureEngine
     from dex_macro_engine import MacroDEXEngine, MacroDEXSnapshot
+    from strike_matrix_engine import StrikeMatrixEngine
 
 # Ensure Windows stdout/stderr safely handles unicode characters
 if hasattr(sys.stdout, "reconfigure"):
@@ -173,6 +181,10 @@ class NiftyDualEngineRunner:
         self.latest_cluster_metrics: Dict[str, Any] = {"cluster_pcr": 1.0, "atm_pcr": 1.0}
         self.zone_entry_cooldowns: Dict[str, datetime] = {}
 
+        # Module 18: Forward-Looking Predictive Option Chain Strike Matrix (POCSM)
+        self.strike_matrix_engine = StrikeMatrixEngine(self.config)
+        self.latest_strike_matrix: Optional[StrikeMatrixSnapshot] = None
+
         # Decoupled 3M Strategic Background Worker & Atomic Snapshot Swapper
         self._strategic_lock = threading.Lock()
         self._strategic_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="3M_StrategicWorker")
@@ -217,9 +229,11 @@ class NiftyDualEngineRunner:
         self.sweep_engine.reset_session()
         self.gex_dex_engine.reset_session()
         self.macro_dex_engine.reset_session()
+        self.strike_matrix_engine.reset_session()
         self.session_lifecycle.reset_session(now.strftime("%Y-%m-%d"))
         self.latest_gex_dex = None
         self.latest_macro_dex = None
+        self.latest_strike_matrix = None
         self.latest_cluster_metrics = {"cluster_pcr": 1.0, "atm_pcr": 1.0}
         self.zone_entry_cooldowns.clear()
         self.latest_strategic_snapshot = None
@@ -504,6 +518,24 @@ class NiftyDualEngineRunner:
                 f"[MACRO DEX TELEMETRY {timestamp.strftime('%H:%M')}] {macro_dex_snap.telemetry_summary} | "
                 f"Fortress Support: {macro_dex_snap.fortress_support_strike:.0f} (Rs. {macro_dex_snap.fortress_support_dex_cr:,.0f} Cr) | "
                 f"Fortress Resist: {macro_dex_snap.fortress_resistance_strike:.0f} (Rs. {macro_dex_snap.fortress_resistance_dex_cr:,.0f} Cr)"
+            )
+
+        # Forward-Looking Predictive Option Chain Strike Matrix Telemetry Log (Module 18)
+        strike_snap = None
+        if getattr(self.config, "enable_strike_matrix_engine", True):
+            strike_snap = self.strike_matrix_engine.evaluate_chain(
+                timestamp=timestamp,
+                spot_price=spot_close,
+                weekly_chain=chain,
+                monthly_chain=None,
+                zone_buffer=self.get_dynamic_zone_buffer()
+            )
+            self.latest_strike_matrix = strike_snap
+            logger.info(
+                f"[PREDICTIVE STRIKE MATRIX {timestamp.strftime('%H:%M')}] Corridor: {strike_snap.active_corridor} | "
+                f"S1={strike_snap.tactical_support_s1:.0f} | R1={strike_snap.tactical_resistance_r1:.0f} | "
+                f"Walls=[Monthly S: {strike_snap.monthly_support_strike:.0f} / R: {strike_snap.monthly_resistance_strike:.0f}] | "
+                f"Posture={strike_snap.market_posture} (InStrikeZone={strike_snap.is_in_strike_zone})"
             )
 
         # Create immutable thread-safe snapshot and atomically swap
@@ -1081,6 +1113,40 @@ class NiftyDualEngineRunner:
                             "key": dyn_key
                         })
 
+        # 2D. Forward-Looking Predictive Strike Matrix Grid Zones (Module 18)
+        if getattr(self.config, "enable_strike_matrix_engine", True) and self.latest_strike_matrix:
+            matrix = self.latest_strike_matrix
+            # Tactical S1 Support
+            if matrix.tactical_support_s1 > 0:
+                s1_dist = spot_price - matrix.tactical_support_s1
+                if abs(s1_dist) <= zone_buffer and is_dir_thesis_allowed("BUY_CALL"):
+                    s1_key = f"STRIKE_MATRIX_SUPPORT_{int(matrix.tactical_support_s1)}"
+                    already_covered = any(int(c["level"]) == int(matrix.tactical_support_s1) and c["zone_type"] == "SUPPORT" for c in candidate_zones)
+                    if not already_covered and not is_zone_on_cooldown(s1_key):
+                        candidate_zones.append({
+                            "source": "PREDICTIVE_STRIKE_MATRIX",
+                            "zone_type": "SUPPORT",
+                            "level": matrix.tactical_support_s1,
+                            "dist": s1_dist,
+                            "anchor": None,
+                            "key": s1_key
+                        })
+            # Tactical R1 Resistance
+            if matrix.tactical_resistance_r1 > 0:
+                r1_dist = spot_price - matrix.tactical_resistance_r1
+                if abs(r1_dist) <= zone_buffer and is_dir_thesis_allowed("BUY_PUT"):
+                    r1_key = f"STRIKE_MATRIX_RESISTANCE_{int(matrix.tactical_resistance_r1)}"
+                    already_covered = any(int(c["level"]) == int(matrix.tactical_resistance_r1) and c["zone_type"] == "RESISTANCE" for c in candidate_zones)
+                    if not already_covered and not is_zone_on_cooldown(r1_key):
+                        candidate_zones.append({
+                            "source": "PREDICTIVE_STRIKE_MATRIX",
+                            "zone_type": "RESISTANCE",
+                            "level": matrix.tactical_resistance_r1,
+                            "dist": r1_dist,
+                            "anchor": None,
+                            "key": r1_key
+                        })
+
         if not candidate_zones:
             return None
 
@@ -1298,6 +1364,76 @@ class NiftyDualEngineRunner:
                         continue
 
             # ------------------------------------------------------------------
+            # Gate 4C: 1-Minute Option High Rejection & Absorption Verification (Module 18)
+            # User Foundational Law: At a key strike zone, wait for the adverse breakout option
+            # (PE at Support, CE at Resistance) to test its historical benchmark high.
+            # Entry is only valid when that option prints an upper rejection wick (>= 45%),
+            # pulls back (>= 2.0 pts), and fails to hold its high - proving institutional seller absorption!
+            # If the adverse option is in a runaway breakout with no rejection, VETO the counter-trade!
+            # ------------------------------------------------------------------
+            rejection_verdict = None
+            if getattr(self.config, "enable_option_high_rejection_gate", True) and hasattr(self, "strike_matrix_engine"):
+                adverse_opt_type = "PE" if zone_type == "SUPPORT" else "CE"
+                adverse_strike = round(zone_level / 50.0) * 50.0
+                adverse_symbol = f"NIFTY{clean_exp}{int(adverse_strike)}{adverse_opt_type}"
+
+                adv_depth_q = self.data_feed.get_option_depth_quote(adverse_symbol)
+                past_bench_high = self.strike_matrix_engine.get_option_benchmark(adverse_strike, adverse_opt_type)
+                if past_bench_high <= 0.0 and anchor:
+                    past_bench_high = anchor.pe_past_high if adverse_opt_type == "PE" else anchor.ce_past_high
+
+                adv_high = float(adv_depth_q.get("high", 0.0))
+                adv_ltp = float(adv_depth_q.get("ltp", 0.0))
+                adv_open = float(adv_depth_q.get("open", adv_ltp))
+                adv_low = float(adv_depth_q.get("low", adv_ltp))
+                adv_close = adv_ltp
+
+                if adv_high > 0.0 and adv_close > 0.0:
+                    adv_bar = {
+                        "open": adv_open,
+                        "high": adv_high,
+                        "low": adv_low,
+                        "close": adv_close
+                    }
+                    rejection_verdict = self.strike_matrix_engine.verify_1m_option_high_rejection(
+                        strike=adverse_strike,
+                        zone_type=zone_type,
+                        opt_1m_bar=adv_bar,
+                        past_high_benchmark=past_bench_high,
+                        option_symbol=adverse_symbol
+                    )
+
+                    if rejection_verdict.verdict == "TRUE_BREAKOUT_IN_PROGRESS":
+                        logger.warning(
+                            f"[GATE 4C VETO: ADVERSE BREAKOUT] {direction} at {zone_level:.1f} vetoed: "
+                            f"{rejection_verdict.reason} (Adverse {adverse_symbol}: High={rejection_verdict.candle_high:.2f}, "
+                            f"Close={rejection_verdict.candle_close:.2f}, Wick={rejection_verdict.rejection_wick_ratio:.1%}). "
+                            f"Never counter-trade an option exploding through resistance/support."
+                        )
+                        continue
+
+                    if past_bench_high > 0.0:
+                        if rejection_verdict.verdict == "HIGH_NOT_TESTED":
+                            logger.warning(
+                                f"[GATE 4C VETO: BENCHMARK NOT TESTED] {direction} at {zone_level:.1f} paused: "
+                                f"{rejection_verdict.reason} (Adverse {adverse_symbol} High={rejection_verdict.candle_high:.2f} < PastHigh={past_bench_high:.2f}). "
+                                f"Wait for option high test and rejection wick confirmation."
+                            )
+                            continue
+                        elif rejection_verdict.verdict == "NO_REJECTION":
+                            logger.warning(
+                                f"[GATE 4C VETO: NO REJECTION WICK] {direction} at {zone_level:.1f} paused: "
+                                f"{rejection_verdict.reason} (Adverse {adverse_symbol}: Wick={rejection_verdict.rejection_wick_ratio:.1%}, "
+                                f"Pullback={rejection_verdict.pullback_pts:.2f} pts). Seller absorption not yet confirmed."
+                            )
+                            continue
+                        elif rejection_verdict.verdict == "CONFIRMED_ABSORPTION_REVERSAL":
+                            logger.info(
+                                f"[GATE 4C PASS: ABSORPTION REVERSAL CONFIRMED] {direction} approved at {zone_level:.1f}: "
+                                f"{rejection_verdict.reason}"
+                            )
+
+            # ------------------------------------------------------------------
             # All Gates Passed: Risk Clamping & Pure 1:3 Target Sizing
             # ------------------------------------------------------------------
             dist_pts = max(5.0, abs(spot_price - zone_level))
@@ -1336,7 +1472,8 @@ class NiftyDualEngineRunner:
                 f"  [PASS] Session Thesis Alignment   : PASS (Directive={directive_str})\n"
                 f"  [PASS] GEX / DEX Exposure Check   : PASS (Spot {spot_price:.1f} vs Flip {flip_val:.1f} | Conviction={p_conv:.1%})\n"
                 f"  [PASS] L2 Microstructure Gate     : PASS (Spread={depth_profile.spread:.2f} pts, Imb={depth_profile.depth_imbalance:+.1%}, Top2Ask={depth_profile.top2_ask_qty:,.0f} qty, Slip={depth_profile.estimated_slippage_pts:.2f} pts)\n"
-                f"  [PASS] Option Zone Low Retest Gate: PASS (LTP={depth_profile.ltp:.2f} <= Low={zone_opt_low:.2f} + Margin)"
+                f"  [PASS] Option Zone Low Retest Gate: PASS (LTP={depth_profile.ltp:.2f} <= Low={zone_opt_low:.2f} + Margin)\n"
+                f"  [PASS] Option High Rejection Gate : PASS ({rejection_verdict.verdict if rejection_verdict else 'BYPASS_NO_BENCHMARK'})"
             )
             logger.info("=" * 75)
 

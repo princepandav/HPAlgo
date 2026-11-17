@@ -250,5 +250,16 @@ class EngineConfig:
     macro_dex_zscore_extreme: float = 1.50                 # Z-score threshold for extreme DEX imbalances
     macro_dex_divergence_window_mins: int = 15             # Window for detecting DEX vs Spot divergence
 
+    # --------------------------------------------------------------------------
+    # Module 18: Forward-Looking Predictive Option Chain Strike Matrix (POCSM)
+    # --------------------------------------------------------------------------
+    enable_strike_matrix_engine: bool = True            # Forward-looking full option chain strike matrix
+    strike_matrix_radius: int = 15                      # Radius of strikes above and below ATM to analyze (15 = 31 strikes)
+    strike_dominance_min_ratio: float = 1.35            # D(K) >= 1.35 confirms Bullish Defense; <= 0.75 confirms Resistance
+    enable_option_high_rejection_gate: bool = True      # 1-minute candle option high rejection verification
+    option_rejection_min_wick_ratio: float = 0.45       # Minimum upper wick ratio on breakout option (>= 45%)
+    option_rejection_min_pullback_pts: float = 2.0      # Minimum pullback from high in 1m candle (>= 2.0 pts)
+    option_high_test_tolerance_pts: float = 1.5         # Tolerance for option to test past high (High >= PastHigh - 1.5 pts)
+
 
 

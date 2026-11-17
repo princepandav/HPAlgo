@@ -417,3 +417,65 @@ class InstitutionalConsensusVerdict:
     telemetry_summary: str = ""
 
 
+@dataclass
+class StrikeProfile:
+    """Metrics for an individual round strike in the forward-looking strike matrix."""
+    strike: float
+    pe_oi: float = 0.0
+    ce_oi: float = 0.0
+    pe_change_oi: float = 0.0          # Intraday ΔPE_OI
+    ce_change_oi: float = 0.0          # Intraday ΔCE_OI
+    strike_pcr: float = 1.0            # pe_oi / ce_oi
+    dominance_score: float = 1.0       # D(K): weighted dominance combining Total OI & ΔOI
+    role: str = "CONTESTED_NEUTRAL"    # "BULLISH_DEFENSE_FLOOR", "RESISTANCE_CEILING", "CONTESTED_NEUTRAL"
+    pe_ltp: float = 0.0
+    ce_ltp: float = 0.0
+    pe_past_high: float = 0.0          # Historical peak PE premium at this strike
+    ce_past_high: float = 0.0          # Historical peak CE premium at this strike
+    last_updated: Optional[datetime] = None
+
+
+@dataclass
+class StrikeMatrixSnapshot:
+    """Forward-looking predictive institutional strike matrix snapshot across the option chain."""
+    timestamp: datetime
+    spot_price: float
+    # Macro Walls (Layer 1)
+    monthly_support_strike: float = 0.0
+    monthly_resistance_strike: float = 0.0
+    weekly_support_strike: float = 0.0
+    weekly_resistance_strike: float = 0.0
+    # Predictive Dynamic Strike Hierarchy (Layer 2 & 3)
+    tactical_support_s1: float = 0.0       # Nearest bullish defense strike below spot
+    tactical_support_s2: float = 0.0       # Secondary support
+    fortress_support: float = 0.0          # Maximum Put OI support strike
+    tactical_resistance_r1: float = 0.0    # Nearest resistance ceiling strike above spot
+    tactical_resistance_r2: float = 0.0    # Secondary resistance
+    fortress_resistance: float = 0.0       # Maximum Call OI resistance strike
+    # State relative to strikes
+    nearest_strike: float = 0.0
+    nearest_strike_role: str = "CONTESTED_NEUTRAL"
+    spot_distance_to_nearest: float = 0.0
+    is_in_strike_zone: bool = False        # True if |spot - nearest_strike| <= zone_buffer
+    active_corridor: str = ""              # e.g., "25300 <-> 25350"
+    market_posture: str = "NEUTRAL"        # "BULLISH_DEFENSE", "BEARISH_CAPPING", "CHOP_RANGE"
+    strikes: Dict[float, StrikeProfile] = field(default_factory=dict)
+
+
+@dataclass
+class OptionRejectionVerdict:
+    """Microstructure verdict of the 1-minute option high rejection verification (Layer 4)."""
+    verified: bool
+    setup_type: str                    # "BUY_CALL" (Put rejection at support) or "BUY_PUT" (Call rejection at resistance)
+    strike: float
+    option_type: str                   # "PE" (at support) or "CE" (at resistance)
+    option_symbol: str
+    rejection_wick_ratio: float = 0.0  # (High - Close) / (High - Low)
+    pullback_pts: float = 0.0          # High - Close
+    past_high: float = 0.0             # P_high_past benchmark
+    candle_high: float = 0.0
+    candle_close: float = 0.0
+    verdict: str = "NO_REJECTION"      # "CONFIRMED_ABSORPTION_REVERSAL", "TRUE_BREAKOUT_IN_PROGRESS", "NO_REJECTION"
+    reason: str = ""
+
+
