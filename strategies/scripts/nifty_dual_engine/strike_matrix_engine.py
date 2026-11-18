@@ -23,12 +23,28 @@ import logging
 from datetime import datetime
 from typing import Dict, List, Optional, Tuple, Any
 
-from strategies.scripts.nifty_dual_engine.config import EngineConfig
-from strategies.scripts.nifty_dual_engine.models import (
-    StrikeProfile,
-    StrikeMatrixSnapshot,
-    OptionRejectionVerdict,
-)
+try:
+    from strategies.scripts.nifty_dual_engine.config import EngineConfig
+    from strategies.scripts.nifty_dual_engine.models import (
+        StrikeProfile,
+        StrikeMatrixSnapshot,
+        OptionRejectionVerdict,
+    )
+except ImportError:
+    try:
+        from .config import EngineConfig
+        from .models import (
+            StrikeProfile,
+            StrikeMatrixSnapshot,
+            OptionRejectionVerdict,
+        )
+    except ImportError:
+        from config import EngineConfig
+        from models import (
+            StrikeProfile,
+            StrikeMatrixSnapshot,
+            OptionRejectionVerdict,
+        )
 
 logger = logging.getLogger("NiftyDualEngine.StrikeMatrix")
 

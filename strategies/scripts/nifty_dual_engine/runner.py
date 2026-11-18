@@ -1657,7 +1657,7 @@ class NiftyDualEngineRunner:
         return None
 
     # --------------------------------------------------------------------------
-    # Phase 6B: 1-Minute Retest Sweep & Dynamic Discount Execution (Legacy Fallback)
+    # Phase 6B: 1-Minute Retest Sweep Adapter (Unified Institutional Execution)
     # --------------------------------------------------------------------------
     def evaluate_1m_retest_sweeps(
         self,
@@ -1669,267 +1669,15 @@ class NiftyDualEngineRunner:
         spot_1m_volume: float
     ) -> Optional[TradeSignal]:
         """
-        Evaluates 1-minute candle ticks for an institutional liquidity sweep.
-        Runs all 4 quantitative validation gates before generating a signal.
+        Optimized adapter redirecting legacy 1m retest sweep calls directly into the
+        unified institutional zone execution engine (evaluate_direct_institutional_zone).
+        Eliminates redundant legacy gate calculations and ensures single-path execution.
         """
-        # Session & Portfolio Permissions Gate
-        fut_q_quick = self.data_feed.get_futures_quote()
-        fut_vol = float(fut_q_quick.get("volume", 0.0))
-        allowed, reason = self.risk_engine.is_session_trade_allowed(
-            timestamp, self.day_state, spot_volume=spot_1m_volume, futures_volume=fut_vol
+        return self.evaluate_direct_institutional_zone(
+            timestamp=timestamp,
+            spot_price=spot_1m_close,
+            spot_volume=spot_1m_volume
         )
-        if not allowed:
-            if timestamp.minute % 5 == 0 and timestamp.second < 2:
-                logger.info(f"[SESSION FILTER] New entries paused: {reason}")
-            return None
-
-        # If zero anchors exist yet, no sweep is possible
-        if not self.sweep_engine.anchors:
-            return None
-
-        # Fast Proximity Filter: Only pull full option chain if spot price is near an anchor (+/- 30 pts)
-        is_near_anchor = any(
-            abs(spot_1m_close - a.s_past) <= 30.0 or abs(spot_1m_low - a.s_past) <= 20.0 or abs(spot_1m_high - a.s_past) <= 20.0
-            for a in self.sweep_engine.anchors.values() if a.active
-        )
-        if not is_near_anchor:
-            return None
-
-        # Proximity Radar Telemetry: Notify operator that spot is approaching a monitored anchor
-        approached_anchor = next(
-            (a for a in self.sweep_engine.anchors.values() if a.active and (abs(spot_1m_close - a.s_past) <= 30.0 or abs(spot_1m_low - a.s_past) <= 20.0 or abs(spot_1m_high - a.s_past) <= 20.0)),
-            None
-        )
-        if approached_anchor and (timestamp.second == 0 or timestamp.second == 30):
-            dist = spot_1m_close - approached_anchor.s_past
-            tgt_opt = "PE" if approached_anchor.zone_type == "RESISTANCE" else "CE"
-            logger.info(
-                f"[PROXIMITY RADAR] Spot={spot_1m_close:.2f} is within {abs(dist):.1f} pts of {approached_anchor.zone_type} "
-                f"(Anchor: {approached_anchor.s_past:.2f} | Strike {approached_anchor.strike:.0f} {tgt_opt}) | "
-                f"Active 1m Scanning for Sweep & Stop-Hunt..."
-            )
-
-        # Fetch live chain
-        spot_ltp, chain = self.data_feed.get_option_chain(self.weekly_expiry, strike_count=10, with_greeks=True)
-        atm_strike = round(spot_1m_close / self.config.strike_step) * self.config.strike_step
-
-        # Resolve Strike Selection: ATM or OTM-1 if ATM premium exceeds threshold
-        chain_by_strike = {float(item.get("strike", 0.0)): item for item in chain}
-        atm_item = chain_by_strike.get(atm_strike, {})
-        atm_ce_ltp = float(atm_item.get("ce", {}).get("ltp", 100.0)) if atm_item else 100.0
-        atm_pe_ltp = float(atm_item.get("pe", {}).get("ltp", 100.0)) if atm_item else 100.0
-
-        # Evaluate both Support (Buy CE) and Resistance (Buy PE) anchors
-        cluster_metrics = self.cluster_engine.calculate_cluster_metrics(spot_1m_close, chain)
-        recent_regimes = self.futures_engine.get_recent_regimes(1)
-        curr_fut_regime = recent_regimes[0] if recent_regimes else "NEUTRAL"
-
-        for option_type in ["CE", "PE"]:
-            zone_type = "SUPPORT" if option_type == "CE" else "RESISTANCE"
-            atm_ltp = atm_ce_ltp if option_type == "CE" else atm_pe_ltp
-
-            # Strike Picker: ATM or OTM-1 if ATM > 120 pts
-            target_strike = atm_strike
-            if atm_ltp > self.config.max_atm_premium_threshold:
-                target_strike = (atm_strike + self.config.strike_step) if option_type == "CE" else (atm_strike - self.config.strike_step)
-
-            target_item = chain_by_strike.get(target_strike, {})
-            opt_data = target_item.get(option_type.lower(), {}) if target_item else {}
-            opt_ltp = float(opt_data.get("ltp", atm_ltp))
-            opt_high = float(opt_data.get("high", opt_ltp + 5.0))
-            opt_low = float(opt_data.get("low", opt_ltp - 5.0))
-
-            # Counter option data (e.g. for Support -> PE is counter option)
-            counter_opt_type = "PE" if option_type == "CE" else "CE"
-            counter_item = chain_by_strike.get(atm_strike, {})
-            counter_data = counter_item.get(counter_opt_type.lower(), {}) if counter_item else {}
-
-            # 1. Sweep Engine Check (Retest Sweep + Dynamic Discount Zone + Ledger Lie Detector)
-            sweeps = self.sweep_engine.evaluate_1m_retest_sweep(
-                timestamp=timestamp,
-                spot_1m_open=spot_1m_open,
-                spot_1m_high=spot_1m_high,
-                spot_1m_low=spot_1m_low,
-                spot_1m_close=spot_1m_close,
-                option_ltp=opt_ltp,
-                option_high=opt_high,
-                option_low=opt_low,
-                option_type=option_type,
-                current_strike=target_strike,
-                option_chain=chain,
-                dte_days=4.0,
-                counter_option_bar=counter_data
-            )
-
-            if not sweeps:
-                continue
-
-            sweep = sweeps[0]
-            anchor = sweep["anchor"]
-            retest_eval = sweep.get("retest_eval")
-
-            # Diagnostic log of detected liquidity sweep & ledger comparison
-            logger.info(
-                f"[LIQUIDITY SWEEP DETECTED] Strike {target_strike:.0f} {option_type} "
-                f"| Anchor Spot={anchor.s_past:.2f} ({zone_type}) "
-                f"| Sweep Depth={sweep['sweep_penetration']:.1f} pts (Allowed: {self.config.retest_sweep_sl_buffer:.1f}-{self.config.retest_sweep_max_depth:.1f} pts) "
-                f"| Wick={sweep['rejection_wick']:.1f} pts (Min: {self.config.absorption_bottom_wick_min_pts:.1f} pts) "
-                f"| Opt LTP={sweep['option_ltp']:.2f} <= ThetaAdj={sweep['theta_adj_p_past_high']:.2f} "
-                f"| Discount={sweep['raw_discount_pts']:.1f} pts (Min: {self.config.min_discount_pts:.1f} pts)"
-            )
-
-            if retest_eval:
-                logger.info(
-                    f"[INSTITUTIONAL RETEST DIAGNOSTIC] Strike {target_strike:.0f} {zone_type} | "
-                    f"Verdict={retest_eval.deployment_verdict} (Conviction={retest_eval.conviction_score:.1%}) | "
-                    f"StopHunt Pierced={retest_eval.spike_pierced_past_high} | "
-                    f"Counter Opt Wick={retest_eval.rejection_wick_ratio*100:.1f}% ({retest_eval.rejection_wick_pts:.1f} pts) | "
-                    f"dOI={retest_eval.delta_oi_counter:+.0f} | dDEX={retest_eval.delta_dex_counter_cr:+.1f} Cr | "
-                    f"Capital Deployment Ratio={retest_eval.capital_deployment_ratio:.1%} | "
-                    f"Theta-Decayed Fair High={retest_eval.theta_adj_option_high:.2f} (Past={retest_eval.past_option_high:.2f})"
-                )
-
-            # Gate 1: Macro Compass (Futures Price-OI State & 10-Point Order Flow Alignment)
-            abs_flag = self.futures_engine.futures_history[-1].get("absorption_flag", "NONE") if self.futures_engine.futures_history else "NONE"
-            if zone_type == "SUPPORT" and not self.futures_engine.is_support_qualified(curr_fut_regime, abs_flag):
-                logger.warning(
-                    f"[GATE 1 VETO: FUTURES STATE] Call setup rejected because Futures is in {curr_fut_regime} "
-                    f"(Collapsing Floor! Requires LONG_BUILDUP, SHORT_COVERING, or NEUTRAL)."
-                )
-                continue
-            if zone_type == "RESISTANCE" and not self.futures_engine.is_resistance_qualified(curr_fut_regime, abs_flag):
-                logger.warning(
-                    f"[GATE 1 VETO: FUTURES STATE] Put setup rejected because Futures is in {curr_fut_regime} "
-                    f"(Requires SHORT_BUILDUP, LONG_UNWINDING, or NEUTRAL)."
-                )
-                continue
-
-            # Gate 2: Consolidation Fuel Engine
-            fuel_check = self.fuel_engine.verify_sweep_fuel(sweep["spot_sweep_price"], zone_type)
-            if not fuel_check["approved"]:
-                logger.warning(
-                    f"[GATE 2 VETO: CONSOLIDATION FUEL] {zone_type} sweep rejected: {fuel_check['reason']} "
-                    f"(Box Range={fuel_check.get('box_range', 0.0):.1f} pts vs max {self.config.consolidation_range_threshold:.1f} pts, "
-                    f"Bars={fuel_check.get('box_bars', 0)} vs min {self.config.consolidation_min_bars})."
-                )
-                continue
-
-            # Gate 3: 5-Strike Cluster PCR Dominance
-            opt_val = self.cluster_engine.validate_option_dominance(zone_type, cluster_metrics)
-            if not opt_val["approved"]:
-                req_str = ">= 1.25 (Put writers dominate)" if zone_type == "SUPPORT" else "<= 0.80 (Call writers dominate)"
-                logger.warning(
-                    f"[GATE 3 VETO: CLUSTER DOMINANCE] Cluster PCR rejected: {opt_val['reason']} "
-                    f"(Current Cluster PCR={cluster_metrics.get('cluster_pcr', 1.0):.2f}, Threshold {req_str})."
-                )
-                continue
-
-            # Gate 3.1: Institutional Session Thesis Gatekeeper
-            thesis_allowed, thesis_reason = self.session_lifecycle.is_trade_allowed_by_thesis(f"BUY_{option_type}")
-            if not thesis_allowed:
-                logger.warning(f"[GATE 3.1 VETO: INSTITUTIONAL THESIS] {thesis_reason}")
-                continue
-
-            # Gate 3.2: GEX / DEX Adaptive Exposure Gatekeeper
-            if self.latest_gex_dex:
-                # Zero Gamma Flip check: if spot is below Zero Flip, Calls are vetoed to avoid waterfall cascade
-                if option_type == "CE" and spot_1m_close < self.latest_gex_dex.zero_gamma_flip:
-                    logger.warning(
-                        f"[GATE 3.2 VETO: GEX ZERO FLIP] Spot ({spot_1m_close:.1f}) is below Zero Gamma Flip ({self.latest_gex_dex.zero_gamma_flip:.1f}). "
-                        f"Dealers net short gamma (Waterfall cascade risk). All Call entries vetoed."
-                    )
-                    continue
-
-                # Adaptive conviction check: require P >= 0.35 (normalized continuous probability)
-                p_conv = self.latest_gex_dex.p_bullish_conviction if option_type == "CE" else self.latest_gex_dex.p_bearish_conviction
-                if p_conv < 0.35:
-                    logger.warning(
-                        f"[GATE 3.3 VETO: ADAPTIVE PROBABILITY] Insufficient institutional conviction for {option_type}: "
-                        f"P={p_conv:.1%} < 35.0% adaptive baseline. Trade blocked."
-                    )
-                    continue
-
-            # Gate 3.4: Institutional Capital Abandonment & Liquidation Shield
-            if retest_eval:
-                if retest_eval.deployment_verdict == "MONEY_ABANDONED_BREAKDOWN" and zone_type == "SUPPORT":
-                    logger.warning(
-                        f"[GATE 3.4 VETO: CAPITAL ABANDONMENT] Support anchor at {anchor.s_past:.1f} was ABANDONED by Put writers! "
-                        f"Writers liquidated {retest_eval.delta_oi_counter:+.0f} contracts. Floor collapsing. CALL buy blocked."
-                    )
-                    continue
-                if retest_eval.deployment_verdict == "MONEY_ABANDONED_BREAKDOWN" and zone_type == "RESISTANCE":
-                    logger.warning(
-                        f"[GATE 3.4 VETO: CAPITAL ABANDONMENT] Resistance anchor at {anchor.s_past:.1f} was COVERED by Call writers! "
-                        f"Writers covered {retest_eval.delta_oi_counter:+.0f} contracts. Ceiling breached. PUT buy blocked."
-                    )
-                    continue
-
-            # All 7 Gates Passed: Display Full Gate Audit Checklist
-            self.trade_counter += 1
-            clamped_sl_pts = sweep["clamped_sl_pts"]
-            target_3r_pts = sweep["target_3r_pts"]
-
-            directive_str = self.session_lifecycle.thesis.strategy_directive if self.session_lifecycle.thesis else "ACTIVE"
-            flip_val = self.latest_gex_dex.zero_gamma_flip if self.latest_gex_dex else 0.0
-            verdict_str = retest_eval.deployment_verdict if retest_eval else "VERIFIED"
-            p_val = p_conv if self.latest_gex_dex else 0.50
-
-            logger.info("=" * 70)
-            logger.info(
-                f"[GATE AUDIT: 7/7 GATES QUALIFIED] Strike {target_strike:.0f} {option_type} ({zone_type})\n"
-                f"  [PASS] Gate 1 (Futures Compass)    : PASS ({curr_fut_regime})\n"
-                f"  [PASS] Gate 2 (Consolidation Fuel) : PASS (Range={fuel_check.get('box_range', 0.0):.1f} pts, {fuel_check.get('box_bars', 0)} bars)\n"
-                f"  [PASS] Gate 3 (Cluster Dominance)  : PASS (Cluster PCR={cluster_metrics.get('cluster_pcr', 1.0):.2f})\n"
-                f"  [PASS] Gate 3.1 (Session Thesis)   : PASS (Directive={directive_str})\n"
-                f"  [PASS] Gate 3.2 (Zero-Gamma Flip)  : PASS (Spot {spot_1m_close:.1f} vs Flip {flip_val:.1f})\n"
-                f"  [PASS] Gate 3.3 (Adaptive Convict) : PASS (P={p_val:.1%})\n"
-                f"  [PASS] Gate 3.4 (Capital Ledger)   : PASS (Verdict={verdict_str})"
-            )
-            logger.info("=" * 70)
-
-            conviction_str = "HIGH_PROBABILITY" if (retest_eval and retest_eval.conviction_score >= 0.65) else opt_val.get("conviction", "NORMAL_PROBABILITY")
-            retest_state_str = "FORTIFIED_TRAP_REVERSAL" if (retest_eval and retest_eval.is_false_breakout_confirmed) else "STANDARD_SWEEP_REVERSAL"
-
-            signal = TradeSignal(
-                signal_id=f"SIG_{self.trade_counter}_{timestamp.strftime('%H%M%S')}",
-                timestamp=timestamp,
-                direction="BUY_CALL" if option_type == "CE" else "BUY_PUT",
-                underlying=self.config.symbol,
-                strike=target_strike,
-                option_type=option_type,
-                expiry_date=self.weekly_expiry or "",
-                spot_at_signal=spot_1m_close,
-                anchor_spot=anchor.s_past,
-                anchor_option_high=anchor.p_past_high,
-                current_option_ltp=opt_ltp,
-                initial_sl_pts=clamped_sl_pts,
-                target_3r_pts=target_3r_pts,
-                target_price=round(opt_ltp + target_3r_pts, 2),
-                stop_loss_price=round(opt_ltp - clamped_sl_pts, 2),
-                conviction=conviction_str,
-                fuel_box_range=fuel_check.get("box_range", 0.0),
-                cluster_pcr=cluster_metrics.get("cluster_pcr", 1.0),
-                fut_state=curr_fut_regime,
-                retest_state=retest_state_str
-            )
-
-            logger.info("=" * 70)
-            logger.info(
-                f"[TRADE SIGNAL GENERATED - ALL 4 GATES QUALIFIED]\n"
-                f"  - Direction   : {signal.direction} (Strike: {signal.strike:.0f} {signal.option_type} | Expiry: {signal.expiry_date})\n"
-                f"  - Spot Level  : {signal.spot_at_signal:.2f} (Anchor: {signal.anchor_spot:.2f}, Swept={sweep['sweep_penetration']:.1f} pts, Wick={sweep['rejection_wick']:.1f} pts)\n"
-                f"  - Option Price: Entry LTP={signal.current_option_ltp:.2f} INR (Anchor High={signal.anchor_option_high:.2f}, Discount={sweep['raw_discount_pts']:.1f} pts)\n"
-                f"  - Stop Loss   : {signal.stop_loss_price:.2f} INR (Risk: {signal.initial_sl_pts:.1f} pts, clamped between 4.5-16.0 pts)\n"
-                f"  - 3R Target   : {signal.target_price:.2f} INR (Target Gain: +{signal.target_3r_pts:.1f} pts | Pure 1:3 Execution)\n"
-                f"  - Gates Status: Futures={signal.fut_state} | Fuel Box={signal.fuel_box_range:.1f} pts | Cluster PCR={signal.cluster_pcr:.2f} ({signal.conviction})"
-            )
-            logger.info("=" * 70)
-
-            # Invalidate anchor so it cannot be repeatedly executed
-            anchor.active = False
-            return signal
-
-        return None
 
     # --------------------------------------------------------------------------
     # Order Dispatch & Position Management (Phase 7)
@@ -2337,6 +2085,43 @@ def main():
 
         # 3. Fast-forward past 60 mins -> 10:30 AM
         t_sweep = datetime(2026, 11, 3, 10, 30)
+        # Mock depth quote where PE tests 160.0 past benchmark and rejects
+        class MockSweepFeed:
+            def __init__(self, base_feed):
+                self.base = base_feed
+                self.client = None
+            def get_futures_quote(self):
+                return self.base.get_futures_quote()
+            def get_option_chain(self, *args, **kwargs):
+                return self.base.get_option_chain(*args, **kwargs)
+            def get_active_expiries(self):
+                return self.base.get_active_expiries()
+            def get_previous_day_close(self):
+                return 24450.0
+            def get_day_open(self):
+                return 24500.0
+            def get_option_depth_quote(self, symbol):
+                if "PE" in symbol:
+                    return {
+                        "symbol": symbol,
+                        "ltp": 140.0,
+                        "open": 145.0,
+                        "high": 161.0,   # Tests 160.0 benchmark
+                        "low": 138.0,
+                        "close": 140.0,  # Rejection wick: (161-145)/(161-138) = 69.5% >= 45%
+                        "depth": {"buy": [{"price": 139.9, "quantity": 1000}], "sell": [{"price": 140.0, "quantity": 1000}]}
+                    }
+                return {
+                    "symbol": symbol,
+                    "ltp": 100.0,
+                    "open": 100.0,
+                    "high": 105.0,
+                    "low": 98.0,
+                    "close": 100.0,
+                    "depth": {"buy": [{"price": 99.9, "quantity": 1000}], "sell": [{"price": 100.0, "quantity": 1000}]}
+                }
+        runner.data_feed = MockSweepFeed(runner.data_feed)
+
         # 1m bar sweeps past 24500 anchor to 24497 (3.0 pts sweep >= 2.0 pts) with rejection wick
         sig = runner.evaluate_1m_retest_sweeps(
             timestamp=t_sweep,
