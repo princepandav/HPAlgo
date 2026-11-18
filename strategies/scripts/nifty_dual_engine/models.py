@@ -351,6 +351,27 @@ class SessionThesis:
 
 
 @dataclass
+class StrikeTerritoryProfile:
+    """
+    Dynamic Strike Territory & PCR Gradient (Module 21).
+    Replaces static PCR thresholds with baseline-relative institutional territory classification.
+    Determines whether a strike node is an unbreakable Put Writer Fortress, Call Writer Ceiling,
+    or Contested Corridor, dynamically dictating the appropriate strategy directive.
+    """
+    strike: float
+    spot_price: float
+    strike_pcr: float
+    change_pcr: float
+    dominance_score: float
+    dynamic_supp_thresh: float
+    dynamic_resist_thresh: float
+    territory_type: str        # "HEAVY_PUT_WRITER_ZONE", "HEAVY_CALL_WRITER_ZONE", "CONTESTED_CORRIDOR"
+    dynamic_directive: str     # "ONLY_BUY_CALLS", "ONLY_BUY_PUTS", "RANGE_BOUND_FADE", "STANDBY"
+    confidence: float = 0.50
+    reason: str = ""
+
+
+@dataclass
 class OptionDepthProfile:
     """
     Real-time L2 order book and microstructure metrics for an active option contract.

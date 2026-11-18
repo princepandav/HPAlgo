@@ -25,11 +25,11 @@ from datetime import datetime, time, timedelta
 import logging
 
 try:
-    from .models import OvernightInventoryProfile, SessionThesis
+    from .models import OvernightInventoryProfile, SessionThesis, StrikeTerritoryProfile
     from .overnight_inventory import OvernightInventoryEngine
     from .gex_dex_engine import MarketExposureProfile
 except ImportError:
-    from models import OvernightInventoryProfile, SessionThesis
+    from models import OvernightInventoryProfile, SessionThesis, StrikeTerritoryProfile
     from overnight_inventory import OvernightInventoryEngine
     from gex_dex_engine import MarketExposureProfile
 
@@ -486,21 +486,168 @@ class SessionLifecycleEngine:
         else:
             return "SESSION_WIND_DOWN", self.thesis
 
-    def is_trade_allowed_by_thesis(self, direction: str) -> Tuple[bool, str]:
+    def calculate_dynamic_pcr_thresholds(
+        self,
+        cluster_metrics: Optional[Dict[str, Any]] = None,
+        strike_matrix: Optional[Any] = None,
+        atm_pcr: Optional[float] = None
+    ) -> Tuple[float, float]:
         """
-        Confirmation Gate: Verifies incoming signal against the current dynamic institutional thesis.
-        Prevents buying against institutional market maker flow.
+        Calculates dynamic support and resistance PCR thresholds relative to current market baseline.
+        Replaces rigid static thresholds (e.g. 0.70 / 1.25) because market is non-stationary.
         """
-        if not self.thesis or not self.thesis.is_locked:
-            return True, "THESIS_WARMUP: Permissive execution during warmup."
+        if atm_pcr is None:
+            atm_pcr = 1.0
+            if cluster_metrics:
+                atm_pcr = float(cluster_metrics.get("atm_pcr", cluster_metrics.get("cluster_pcr", 1.0)))
+            elif strike_matrix and hasattr(strike_matrix, "strikes") and strike_matrix.strikes:
+                atm_k = getattr(strike_matrix, "atm_strike", None)
+                if atm_k and atm_k in strike_matrix.strikes:
+                    prof = strike_matrix.strikes[atm_k]
+                    if prof.ce_oi > 0:
+                        atm_pcr = prof.pe_oi / prof.ce_oi
 
+        # Dynamic Bullish Support Threshold:
+        # In a high-PCR environment (e.g. 1.40), threshold scales up to 1.35
+        # In a low-PCR environment (e.g. 0.80), threshold adjusts to 1.15
+        supp_thresh = round(max(1.15, min(1.50, atm_pcr * 1.05)), 2)
+
+        # Dynamic Bearish Resistance Threshold:
+        # In a high-PCR environment (e.g. 1.40), 0.70 is too low to be resistance -> adjusted up to 0.85
+        # In a low-PCR environment (e.g. 0.80), threshold scales down to 0.75
+        resist_thresh = round(min(0.85, max(0.60, atm_pcr * 0.90)), 2)
+
+        return supp_thresh, resist_thresh
+
+    def evaluate_strike_territory(
+        self,
+        strike: float,
+        spot_price: float,
+        strike_matrix: Optional[Any] = None,
+        cluster_metrics: Optional[Dict[str, Any]] = None
+    ) -> StrikeTerritoryProfile:
+        """
+        Evaluates the dynamic institutional territory at a specific strike node K.
+        Determines whether the strike is an unbreakable Put Writer Fortress, Call Writer Ceiling,
+        or Contested Corridor, dynamically dictating whether only Calls or Puts can be traded.
+        """
+        supp_thresh, resist_thresh = self.calculate_dynamic_pcr_thresholds(cluster_metrics, strike_matrix)
+
+        # Extract strike profile if available
+        strike_pcr = 1.0
+        change_pcr = 1.0
+        dom_score = 1.0
+        pe_oi = 0.0
+        ce_oi = 0.0
+        pe_doi = 0.0
+        ce_doi = 0.0
+
+        if strike_matrix and hasattr(strike_matrix, "strikes") and strike in strike_matrix.strikes:
+            prof = strike_matrix.strikes[strike]
+            pe_oi = prof.pe_oi
+            ce_oi = prof.ce_oi
+            pe_doi = prof.pe_change_oi
+            ce_doi = prof.ce_change_oi
+            strike_pcr = prof.strike_pcr
+            dom_score = prof.dominance_score
+        elif cluster_metrics:
+            strike_pcr = float(cluster_metrics.get("cluster_pcr", 1.0))
+            dom_score = strike_pcr
+
+        change_pcr = round(max(0.0, pe_doi) / max(1.0, max(0.0, ce_doi)), 2) if (pe_doi != 0 or ce_doi != 0) else strike_pcr
+
+        # Territory Classification:
+        # 1. HEAVY_PUT_WRITER_ZONE (Unbreakable Support Floor):
+        # Strike PCR >= Dynamic Support Threshold OR (Dominance >= 1.25 and Put Writers adding/defending OI)
+        is_heavy_put = (strike_pcr >= supp_thresh) or (dom_score >= 1.25 and pe_doi >= -10000)
+
+        # 2. HEAVY_CALL_WRITER_ZONE (Capped Resistance Ceiling):
+        # Strike PCR <= Dynamic Resistance Threshold OR (Dominance <= 0.75 and Call Writers adding/defending OI)
+        is_heavy_call = (strike_pcr <= resist_thresh) or (dom_score <= 0.75 and ce_doi >= -10000)
+
+        if is_heavy_put and not is_heavy_call:
+            territory_type = "HEAVY_PUT_WRITER_ZONE"
+            dynamic_directive = "ONLY_BUY_CALLS"
+            confidence = min(0.98, max(0.75, 0.50 + (dom_score - 1.0) * 0.25))
+            reason = (
+                f"Heavy Put Writer Fortress at {int(strike)}: Strike PCR={strike_pcr:.2f} >= {supp_thresh:.2f} "
+                f"(D={dom_score:.2f}, ΔPE_OI={pe_doi:+,.0f}). Directive is dynamically locked to ONLY_BUY_CALLS."
+            )
+        elif is_heavy_call and not is_heavy_put:
+            territory_type = "HEAVY_CALL_WRITER_ZONE"
+            dynamic_directive = "ONLY_BUY_PUTS"
+            confidence = min(0.98, max(0.75, 0.50 + (1.0 - dom_score) * 0.25))
+            reason = (
+                f"Heavy Call Writer Fortress at {int(strike)}: Strike PCR={strike_pcr:.2f} <= {resist_thresh:.2f} "
+                f"(D={dom_score:.2f}, ΔCE_OI={ce_doi:+,.0f}). Directive is dynamically locked to ONLY_BUY_PUTS."
+            )
+        else:
+            territory_type = "CONTESTED_CORRIDOR"
+            if self.thesis and self.thesis.strategy_directive in ("ONLY_BUY_CALLS", "ONLY_BUY_PUTS"):
+                dynamic_directive = self.thesis.strategy_directive
+            else:
+                dynamic_directive = "RANGE_BOUND_FADE"
+            confidence = 0.65
+            reason = f"Contested Strike Corridor at {int(strike)}: PCR={strike_pcr:.2f} in neutral band [{resist_thresh:.2f}, {supp_thresh:.2f}]."
+
+        return StrikeTerritoryProfile(
+            strike=strike,
+            spot_price=spot_price,
+            strike_pcr=strike_pcr,
+            change_pcr=change_pcr,
+            dominance_score=dom_score,
+            dynamic_supp_thresh=supp_thresh,
+            dynamic_resist_thresh=resist_thresh,
+            territory_type=territory_type,
+            dynamic_directive=dynamic_directive,
+            confidence=confidence,
+            reason=reason
+        )
+
+    def is_trade_allowed_by_thesis(
+        self,
+        direction: str,
+        spot_price: Optional[float] = None,
+        strike: Optional[float] = None,
+        strike_matrix: Optional[Any] = None,
+        cluster_metrics: Optional[Dict[str, Any]] = None
+    ) -> Tuple[bool, str]:
+        """
+        Confirmation Gate: Verifies incoming signal against the Dynamic Strike Territory and Session Thesis.
+        Prevents buying against local or macro institutional market maker flow.
+        """
         is_put = direction.upper() in ("BUY_PUT", "BUY_PE", "PUT", "PE")
         is_call = direction.upper() in ("BUY_CALL", "BUY_CE", "CALL", "CE")
 
+        # 1. Strike-Level Dynamic Territory Check (Highest Granularity)
+        if strike is not None and spot_price is not None:
+            territory = self.evaluate_strike_territory(
+                strike=strike,
+                spot_price=spot_price,
+                strike_matrix=strike_matrix,
+                cluster_metrics=cluster_metrics
+            )
+            if territory.territory_type == "HEAVY_PUT_WRITER_ZONE" and is_put:
+                return False, (
+                    f"DYNAMIC_THESIS_VETO: Strike {int(strike)} is a HEAVY_PUT_WRITER_ZONE "
+                    f"(PCR={territory.strike_pcr:.2f}, D={territory.dominance_score:.2f}). "
+                    f"All PUT entries strictly blocked into Put Writer Fortress!"
+                )
+            if territory.territory_type == "HEAVY_CALL_WRITER_ZONE" and is_call:
+                return False, (
+                    f"DYNAMIC_THESIS_VETO: Strike {int(strike)} is a HEAVY_CALL_WRITER_ZONE "
+                    f"(PCR={territory.strike_pcr:.2f}, D={territory.dominance_score:.2f}). "
+                    f"All CALL entries strictly blocked into Call Writer Fortress!"
+                )
+
+        # 2. Macro Session Thesis Check (Fallback / Global)
+        if not self.thesis or not self.thesis.is_locked:
+            return True, "THESIS_WARMUP: Permissive execution during warmup."
+
         if self.thesis.strategy_directive == "ONLY_BUY_CALLS" and is_put:
-            return False, f"THESIS_VETO: Thesis is {self.thesis.regime} (Dominance: {self.thesis.dominant_party}). All PUT entries blocked."
+            return False, f"THESIS_VETO: Global Thesis is {self.thesis.regime} (Dominance: {self.thesis.dominant_party}). All PUT entries blocked."
 
         if self.thesis.strategy_directive == "ONLY_BUY_PUTS" and is_call:
-            return False, f"THESIS_VETO: Thesis is {self.thesis.regime} (Dominance: {self.thesis.dominant_party}). All CALL entries blocked."
+            return False, f"THESIS_VETO: Global Thesis is {self.thesis.regime} (Dominance: {self.thesis.dominant_party}). All CALL entries blocked."
 
         return True, "THESIS_CONFIRMED: Trade aligns with institutional stance."
