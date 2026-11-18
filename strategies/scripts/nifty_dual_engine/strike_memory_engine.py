@@ -201,6 +201,12 @@ class StrikeMemoryEngine:
         ce_spr, ce_imb, ce_top2, ce_slip = extract_depth_metrics(ce_depth_quote)
         pe_spr, pe_imb, pe_top2, pe_slip = extract_depth_metrics(pe_depth_quote)
 
+        # Extract Implied Volatility (IV) and compute Strike IV Skew
+        ce_iv = float(ce_depth_quote.get("iv", ce_oi_data.get("iv", 0.0)) or 14.0)
+        pe_iv = float(pe_depth_quote.get("iv", pe_oi_data.get("iv", 0.0)) or 14.0)
+        strike_iv_skew = round(pe_iv - ce_iv, 2)
+        atm_iv = round((ce_iv + pe_iv) / 2.0, 2)
+
         # Vector 4: Macro DEX & Futures Order Flow
         fut_q = futures_quote or {}
         fut_p = float(fut_q.get("ltp", fut_q.get("price", spot_price)))
@@ -219,12 +225,16 @@ class StrikeMemoryEngine:
             ce_open=ce_open,
             ce_close=ce_close,
             ce_vwap=ce_vwap,
+            ce_iv=ce_iv,
             pe_ltp=pe_ltp,
             pe_high=pe_high,
             pe_low=pe_low,
             pe_open=pe_open,
             pe_close=pe_close,
             pe_vwap=pe_vwap,
+            pe_iv=pe_iv,
+            strike_iv_skew=strike_iv_skew,
+            atm_iv=atm_iv,
             ce_total_oi=ce_total_oi,
             pe_total_oi=pe_total_oi,
             ce_change_oi=ce_change_oi,
@@ -261,6 +271,10 @@ class StrikeMemoryEngine:
                 latest.pe_low = min(latest.pe_low, pe_low) if latest.pe_low > 0 else pe_low
                 latest.pe_ltp = pe_ltp
                 latest.spot_price = spot_price
+                latest.ce_iv = ce_iv
+                latest.pe_iv = pe_iv
+                latest.strike_iv_skew = strike_iv_skew
+                latest.atm_iv = atm_iv
                 return latest
 
         # Store fresh snapshot
@@ -391,6 +405,23 @@ class StrikeMemoryEngine:
             tgt_expansion = max(0.0, tgt_curr_ltp - tgt_prior_low) if tgt_prior_low > 0.0 else 0.0
             tgt_retest_valid = (tgt_expansion <= max_opt_margin) or (tgt_prior_low <= 0.0)
 
+            # Vector 5: Implied Volatility & High-IV Seller Absorption
+            adv_prior_iv = prior_snapshot.pe_iv
+            adv_curr_iv = current_snapshot.pe_iv
+            adv_iv_shift = round(adv_curr_iv - adv_prior_iv, 2)
+            tgt_prior_iv = prior_snapshot.ce_iv
+            tgt_curr_iv = current_snapshot.ce_iv
+            tgt_iv_shift = round(tgt_curr_iv - tgt_prior_iv, 2)
+
+            # Seller actively selling high IV:
+            # Adverse PE tested high level while IV was elevated (>= prior or >= 13.5) and was rejected
+            seller_high_iv_abs = adv_tested_high and (adv_curr_iv >= adv_prior_iv - 0.2 or adv_curr_iv >= 13.5) and adv_rejected
+            iv_summary = (
+                f"Adverse PE IV={adv_curr_iv:.1f}% ({adv_iv_shift:+.1f}%) | "
+                f"Target CE IV={tgt_curr_iv:.1f}% ({tgt_iv_shift:+.1f}%) | "
+                f"High-IV Absorption={'CONFIRMED' if seller_high_iv_abs else 'NEUTRAL'}"
+            )
+
             # Check if adverse PE is in runaway breakout
             if adv_curr_close >= (adv_curr_high - 0.75) and adv_wick_ratio < 0.20 and adv_curr_high > adv_prior_high:
                 return StrikeComparisonVerdict(
@@ -407,9 +438,15 @@ class StrikeMemoryEngine:
                     adverse_wick_ratio=round(adv_wick_ratio, 3),
                     adverse_pullback_pts=round(adv_pullback, 2),
                     adverse_rejected=False,
+                    adverse_iv=round(adv_curr_iv, 2),
+                    adverse_iv_shift=adv_iv_shift,
                     target_option_type="CE",
                     target_opt_expansion_pts=round(tgt_expansion, 2),
                     target_retest_valid=tgt_retest_valid,
+                    target_iv=round(tgt_curr_iv, 2),
+                    target_iv_shift=tgt_iv_shift,
+                    seller_high_iv_absorption=False,
+                    iv_summary=iv_summary,
                     verdict="TRUE_BREAKOUT_IN_PROGRESS",
                     approved=False,
                     setup_type="BUY_CALL",
@@ -425,6 +462,8 @@ class StrikeMemoryEngine:
 
             if confirmed_bullish:
                 conf = 0.88 if (delta_pe_oi > min_doi_diff and adv_wick_ratio >= 0.55) else 0.80
+                if seller_high_iv_abs:
+                    conf = min(0.95, conf + 0.05)
                 return StrikeComparisonVerdict(
                     strike=strike,
                     timestamp=t_curr,
@@ -440,9 +479,15 @@ class StrikeMemoryEngine:
                     adverse_wick_ratio=round(adv_wick_ratio, 3),
                     adverse_pullback_pts=round(adv_pullback, 2),
                     adverse_rejected=True,
+                    adverse_iv=round(adv_curr_iv, 2),
+                    adverse_iv_shift=adv_iv_shift,
                     target_option_type="CE",
                     target_opt_expansion_pts=round(tgt_expansion, 2),
                     target_retest_valid=True,
+                    target_iv=round(tgt_curr_iv, 2),
+                    target_iv_shift=tgt_iv_shift,
+                    seller_high_iv_absorption=seller_high_iv_abs,
+                    iv_summary=iv_summary,
                     microstructure_absorption_flag=current_snapshot.futures_absorption_flag,
                     dex_capital_shift_cr=round(current_snapshot.strike_net_dex_cr - prior_snapshot.strike_net_dex_cr, 2),
                     verdict="CONFIRMED_BULLISH_ABSORPTION",
@@ -453,7 +498,8 @@ class StrikeMemoryEngine:
                     reason=(
                         f"CONFIRMED BULLISH ABSORPTION at {int(strike)}: Adverse PE surged to {adv_curr_high:.2f} "
                         f"(tested {adv_prior_high:.2f}), rejected with {adv_wick_ratio:.1%} wick (-{adv_pullback:.2f} pts pullback). "
-                        f"Put Writers dominant (D={current_snapshot.dominance_score:.2f}, ΔPE_OI={delta_pe_oi:+,.0f}). Target CE at discount."
+                        f"Put Writers dominant (D={current_snapshot.dominance_score:.2f}, ΔPE_OI={delta_pe_oi:+,.0f}). "
+                        f"High-IV Absorption={'YES' if seller_high_iv_abs else 'NEUTRAL'}. Target CE at discount."
                     )
                 )
 
@@ -486,6 +532,23 @@ class StrikeMemoryEngine:
             tgt_expansion = max(0.0, tgt_curr_ltp - tgt_prior_low) if tgt_prior_low > 0.0 else 0.0
             tgt_retest_valid = (tgt_expansion <= max_opt_margin) or (tgt_prior_low <= 0.0)
 
+            # Vector 5: Implied Volatility & High-IV Seller Absorption
+            adv_prior_iv = prior_snapshot.ce_iv
+            adv_curr_iv = current_snapshot.ce_iv
+            adv_iv_shift = round(adv_curr_iv - adv_prior_iv, 2)
+            tgt_prior_iv = prior_snapshot.pe_iv
+            tgt_curr_iv = current_snapshot.pe_iv
+            tgt_iv_shift = round(tgt_curr_iv - tgt_prior_iv, 2)
+
+            # Seller actively selling high IV:
+            # Adverse CE tested high level while IV was elevated (>= prior or >= 13.5) and was rejected
+            seller_high_iv_abs = adv_tested_high and (adv_curr_iv >= adv_prior_iv - 0.2 or adv_curr_iv >= 13.5) and adv_rejected
+            iv_summary = (
+                f"Adverse CE IV={adv_curr_iv:.1f}% ({adv_iv_shift:+.1f}%) | "
+                f"Target PE IV={tgt_curr_iv:.1f}% ({tgt_iv_shift:+.1f}%) | "
+                f"High-IV Absorption={'CONFIRMED' if seller_high_iv_abs else 'NEUTRAL'}"
+            )
+
             # Check if adverse CE is in runaway breakout
             if adv_curr_close >= (adv_curr_high - 0.75) and adv_wick_ratio < 0.20 and adv_curr_high > adv_prior_high:
                 return StrikeComparisonVerdict(
@@ -502,9 +565,15 @@ class StrikeMemoryEngine:
                     adverse_wick_ratio=round(adv_wick_ratio, 3),
                     adverse_pullback_pts=round(adv_pullback, 2),
                     adverse_rejected=False,
+                    adverse_iv=round(adv_curr_iv, 2),
+                    adverse_iv_shift=adv_iv_shift,
                     target_option_type="PE",
                     target_opt_expansion_pts=round(tgt_expansion, 2),
                     target_retest_valid=tgt_retest_valid,
+                    target_iv=round(tgt_curr_iv, 2),
+                    target_iv_shift=tgt_iv_shift,
+                    seller_high_iv_absorption=False,
+                    iv_summary=iv_summary,
                     verdict="TRUE_BREAKOUT_IN_PROGRESS",
                     approved=False,
                     setup_type="BUY_PUT",
@@ -519,6 +588,8 @@ class StrikeMemoryEngine:
 
             if confirmed_bearish:
                 conf = 0.88 if (delta_ce_oi > min_doi_diff and adv_wick_ratio >= 0.55) else 0.80
+                if seller_high_iv_abs:
+                    conf = min(0.95, conf + 0.05)
                 return StrikeComparisonVerdict(
                     strike=strike,
                     timestamp=t_curr,
@@ -534,9 +605,15 @@ class StrikeMemoryEngine:
                     adverse_wick_ratio=round(adv_wick_ratio, 3),
                     adverse_pullback_pts=round(adv_pullback, 2),
                     adverse_rejected=True,
+                    adverse_iv=round(adv_curr_iv, 2),
+                    adverse_iv_shift=adv_iv_shift,
                     target_option_type="PE",
                     target_opt_expansion_pts=round(tgt_expansion, 2),
                     target_retest_valid=True,
+                    target_iv=round(tgt_curr_iv, 2),
+                    target_iv_shift=tgt_iv_shift,
+                    seller_high_iv_absorption=seller_high_iv_abs,
+                    iv_summary=iv_summary,
                     microstructure_absorption_flag=current_snapshot.futures_absorption_flag,
                     dex_capital_shift_cr=round(current_snapshot.strike_net_dex_cr - prior_snapshot.strike_net_dex_cr, 2),
                     verdict="CONFIRMED_BEARISH_ABSORPTION",
@@ -547,7 +624,8 @@ class StrikeMemoryEngine:
                     reason=(
                         f"CONFIRMED BEARISH ABSORPTION at {int(strike)}: Adverse CE surged to {adv_curr_high:.2f} "
                         f"(tested {adv_prior_high:.2f}), rejected with {adv_wick_ratio:.1%} wick (-{adv_pullback:.2f} pts pullback). "
-                        f"Call Writers dominant (D={current_snapshot.dominance_score:.2f}, ΔCE_OI={delta_ce_oi:+,.0f}). Target PE at discount."
+                        f"Call Writers dominant (D={current_snapshot.dominance_score:.2f}, ΔCE_OI={delta_ce_oi:+,.0f}). "
+                        f"High-IV Absorption={'YES' if seller_high_iv_abs else 'NEUTRAL'}. Target PE at discount."
                     )
                 )
 

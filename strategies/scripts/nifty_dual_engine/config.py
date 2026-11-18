@@ -211,8 +211,14 @@ class EngineConfig:
     enable_unified_consensus_gate: bool = True   # Single-Pass Institutional Consensus Gatekeeper (>= 75%)
     consensus_qualification_threshold: float = 0.75 # Minimum 75% consensus to qualify trade entry (User required: >= 75-80%)
     high_conviction_consensus_threshold: float = 0.80 # 80%+ consensus triggers High Conviction tier
-    enable_futures_hard_contradiction_veto: bool = True # Hard veto: Never buy Put on LONG_BUILDUP, never buy Call on SHORT_BUILDUP
+    enable_futures_hard_contradiction_veto: bool = False # Disabled: Futures compass is replaced by advanced DEX & IV
     require_thesis_lock_for_entry: bool = True    # Prohibit pre-09:30 trade execution until Institutional Thesis is locked
+
+    # Consensus Component Weights (Total = 1.00): Zero dependency on inaccurate Futures Compass
+    consensus_dex_weight: float = 0.30            # Advanced DEX Macro & Strike-level Capital Flow (30%)
+    consensus_iv_weight: float = 0.25             # Advanced IV Dynamics & High-IV Seller Absorption (25%)
+    consensus_cluster_weight: float = 0.25        # Multi-Strike Cluster PCR Dominance (25%)
+    consensus_thesis_weight: float = 0.20         # Institutional Session Thesis Alignment (20%)
 
     # Module 14B: Option-First Polarity Inversion & Institutional Absorption Engine
     enable_option_confirmed_polarity: bool = True     # Require option breakout & zero absorption for polarity inversion
@@ -270,6 +276,17 @@ class EngineConfig:
     strike_revisit_min_elapsed_sec: float = 25.0        # Minimum seconds elapsed to consider a visit a true retest
     strike_marginal_doi_min_threshold: float = 25000.0  # Minimum ΔOI difference to establish marginal writer dominance
     strike_target_opt_max_expansion_pts: float = 2.5    # Maximum option price expansion above zone low for entry
+
+    # --------------------------------------------------------------------------
+    # Module 20: Quantitative Implied Volatility & Premium Fear Absorption Engine
+    # --------------------------------------------------------------------------
+    enable_iv_fear_engine: bool = True                  # Quantitative IV & fear/greed premium absorption
+    iv_baseline_normal: float = 13.5                    # Normal baseline NIFTY ATM IV (%)
+    iv_high_fear_threshold: float = 16.5                # IV level signaling panic/fear or excessive call chasing (%)
+    iv_seller_absorption_tolerance_pts: float = 1.5     # Price tolerance for option retesting past high level (pts)
+    iv_seller_absorption_min_wick: float = 0.45         # Upper rejection wick on adverse option during high IV (>= 45%)
+    iv_seller_absorption_min_pullback: float = 2.0      # Minimum pullback from high during high IV test (>= 2.0 pts)
+
 
 
 

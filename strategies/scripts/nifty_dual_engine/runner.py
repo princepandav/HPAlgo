@@ -69,6 +69,7 @@ try:
     from .dex_macro_engine import MacroDEXEngine, MacroDEXSnapshot
     from .strike_matrix_engine import StrikeMatrixEngine
     from .strike_memory_engine import StrikeMemoryEngine
+    from .iv_fear_engine import OptionIVFearEngine, IVFearVerdict
 except ImportError:
     from config import EngineConfig
     from models import (
@@ -103,6 +104,7 @@ except ImportError:
     from dex_macro_engine import MacroDEXEngine, MacroDEXSnapshot
     from strike_matrix_engine import StrikeMatrixEngine
     from strike_memory_engine import StrikeMemoryEngine
+    from iv_fear_engine import OptionIVFearEngine, IVFearVerdict
 
 # Ensure Windows stdout/stderr safely handles unicode characters
 if hasattr(sys.stdout, "reconfigure"):
@@ -195,6 +197,10 @@ class NiftyDualEngineRunner:
         self.strike_memory_engine = StrikeMemoryEngine(self.config)
         self.latest_strike_verdict: Optional[StrikeComparisonVerdict] = None
 
+        # Module 20: Quantitative Implied Volatility & Premium Fear Absorption Engine
+        self.iv_fear_engine = OptionIVFearEngine(self.config)
+        self.latest_iv_verdict: Optional[IVFearVerdict] = None
+
         # Decoupled 3M Strategic Background Worker & Atomic Snapshot Swapper
         self._strategic_lock = threading.Lock()
         self._strategic_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="3M_StrategicWorker")
@@ -241,11 +247,13 @@ class NiftyDualEngineRunner:
         self.macro_dex_engine.reset_session()
         self.strike_matrix_engine.reset_session()
         self.strike_memory_engine.reset_session()
+        self.iv_fear_engine.reset_session()
         self.session_lifecycle.reset_session(now.strftime("%Y-%m-%d"))
         self.latest_gex_dex = None
         self.latest_macro_dex = None
         self.latest_strike_matrix = None
         self.latest_strike_verdict = None
+        self.latest_iv_verdict = None
         self.latest_cluster_metrics = {"cluster_pcr": 1.0, "atm_pcr": 1.0}
         self.zone_entry_cooldowns.clear()
         self.latest_strategic_snapshot = None
@@ -688,19 +696,24 @@ class NiftyDualEngineRunner:
     def evaluate_institutional_consensus(
         self,
         zone_type: str,
-        spot_price: float
+        spot_price: float,
+        strike: Optional[float] = None,
+        comp_verdict: Optional[StrikeComparisonVerdict] = None,
+        chain_data: Optional[List[Dict[str, Any]]] = None
     ) -> InstitutionalConsensusVerdict:
         """
         Evaluates a unified single-pass Bayesian consensus score across:
-          1. Futures Price-OI Compass (weight 0.30)
-          2. Cluster PCR Dominance (weight 0.25)
-          3. Session Thesis Alignment (weight 0.25)
-          4. GEX/DEX Adaptive Conviction (weight 0.20)
+          1. Advanced DEX Capital Deployment & Elasticity (weight 0.30)
+          2. Advanced IV Dynamics & High-IV Seller Absorption (weight 0.25)
+          3. Multi-Strike Cluster PCR Dominance (weight 0.25)
+          4. Session Thesis Alignment (weight 0.20)
+        Note: The inaccurate Futures Price-OI Compass has been fully removed from consensus.
         Enforces structural physical hard vetoes (Zero Gamma Flip & Strong Thesis Contradiction).
-        Qualifies trade entry if consensus_score >= consensus_qualification_threshold (default 0.60).
+        Qualifies trade entry if consensus_score >= consensus_qualification_threshold (default 0.75).
         """
         option_type = "CE" if zone_type == "SUPPORT" else "PE"
         direction = "BUY_CALL" if option_type == "CE" else "BUY_PUT"
+        target_k = strike or round(spot_price / self.config.strike_step) * self.config.strike_step
 
         # Check Hard Veto 1: Spot below Zero Gamma Flip for Call buys (waterfall cascade risk)
         if self.latest_gex_dex:
@@ -710,9 +723,11 @@ class NiftyDualEngineRunner:
                     direction=direction,
                     consensus_score=0.0,
                     conviction_tier="REJECTED",
-                    futures_score=0.0,
+                    dex_score=0.0,
+                    iv_score=0.0,
                     cluster_score=0.0,
                     thesis_score=0.0,
+                    futures_score=0.0,
                     gex_score=0.0,
                     hard_veto_reason=f"Spot ({spot_price:.1f}) is below Zero Gamma Flip ({self.latest_gex_dex.zero_gamma_flip:.1f}). Cascade risk vetoes Calls.",
                     telemetry_summary="Hard Veto: Zero Gamma Flip Breached"
@@ -726,9 +741,11 @@ class NiftyDualEngineRunner:
                 direction=direction,
                 consensus_score=0.0,
                 conviction_tier="REJECTED",
-                futures_score=0.0,
+                dex_score=0.0,
+                iv_score=0.0,
                 cluster_score=0.0,
                 thesis_score=0.0,
+                futures_score=0.0,
                 gex_score=0.0,
                 macro_dex_score=0.0,
                 hard_veto_reason=f"Institutional Thesis Veto: {thesis_reason}",
@@ -745,9 +762,11 @@ class NiftyDualEngineRunner:
                         direction=direction,
                         consensus_score=0.0,
                         conviction_tier="REJECTED",
-                        futures_score=0.0,
+                        dex_score=0.0,
+                        iv_score=0.0,
                         cluster_score=0.0,
                         thesis_score=0.0,
+                        futures_score=0.0,
                         gex_score=0.0,
                         macro_dex_score=0.0,
                         hard_veto_reason=f"Macro DEX Hard Veto: {dex_div['reason']}",
@@ -759,31 +778,33 @@ class NiftyDualEngineRunner:
                         direction=direction,
                         consensus_score=0.0,
                         conviction_tier="REJECTED",
-                        futures_score=0.0,
+                        dex_score=0.0,
+                        iv_score=0.0,
                         cluster_score=0.0,
                         thesis_score=0.0,
+                        futures_score=0.0,
                         gex_score=0.0,
                         macro_dex_score=0.0,
                         hard_veto_reason=f"Macro DEX Hard Veto: {dex_div['reason']}",
                         telemetry_summary="Hard Veto: Macro DEX Bullish Divergence (Bear Trap)"
                     )
 
-        # Resolve Futures Regime & Order Flow Telemetry
-        recent_regimes = self.futures_engine.get_recent_regimes(1)
-        curr_fut_regime = recent_regimes[0] if recent_regimes else "NEUTRAL"
-        abs_flag = self.futures_engine.futures_history[-1].get("absorption_flag", "NONE") if self.futures_engine.futures_history else "NONE"
-
-        # Check Hard Veto 4: Direct Futures Regime Contradiction
-        if getattr(self.config, "enable_futures_hard_contradiction_veto", True):
+        # Check Hard Veto 4: Direct Futures Regime Contradiction (Disabled by default)
+        if getattr(self.config, "enable_futures_hard_contradiction_veto", False):
+            recent_regimes = self.futures_engine.get_recent_regimes(1)
+            curr_fut_regime = recent_regimes[0] if recent_regimes else "NEUTRAL"
+            abs_flag = self.futures_engine.futures_history[-1].get("absorption_flag", "NONE") if self.futures_engine.futures_history else "NONE"
             if zone_type == "SUPPORT" and curr_fut_regime == "SHORT_BUILDUP" and abs_flag != "BULLISH_ABSORPTION":
                 return InstitutionalConsensusVerdict(
                     approved=False,
                     direction=direction,
                     consensus_score=0.0,
                     conviction_tier="REJECTED",
-                    futures_score=0.10,
+                    dex_score=0.0,
+                    iv_score=0.0,
                     cluster_score=0.0,
                     thesis_score=0.0,
+                    futures_score=0.10,
                     gex_score=0.0,
                     macro_dex_score=0.0,
                     hard_veto_reason=f"Futures Direct Contradiction: Collapsing Floor under aggressive {curr_fut_regime} without BULLISH_ABSORPTION. CALL buy vetoed.",
@@ -795,42 +816,126 @@ class NiftyDualEngineRunner:
                     direction=direction,
                     consensus_score=0.0,
                     conviction_tier="REJECTED",
-                    futures_score=0.10,
+                    dex_score=0.0,
+                    iv_score=0.0,
                     cluster_score=0.0,
                     thesis_score=0.0,
+                    futures_score=0.10,
                     gex_score=0.0,
                     macro_dex_score=0.0,
                     hard_veto_reason=f"Futures Direct Contradiction: Expanding Ceiling under aggressive {curr_fut_regime} without BEARISH_ABSORPTION. PUT buy vetoed.",
                     telemetry_summary=f"Hard Veto: Futures {curr_fut_regime} Contradiction"
                 )
 
-        # 1. Sub-Score: Futures Price-OI Compass (Weight 0.25)
-        w_fut = 0.25
-        if zone_type == "SUPPORT":
-            if curr_fut_regime in ("LONG_BUILDUP", "SHORT_COVERING"):
-                s_fut = 1.0
-            elif curr_fut_regime == "NEUTRAL":
-                s_fut = 0.65
-            elif abs_flag == "BULLISH_ABSORPTION":
-                s_fut = 0.75
-            elif curr_fut_regime == "LONG_UNWINDING":
-                s_fut = 0.30
-            else:  # SHORT_BUILDUP
-                s_fut = 0.10
-        else:  # RESISTANCE
-            if curr_fut_regime in ("SHORT_BUILDUP", "LONG_UNWINDING"):
-                s_fut = 1.0
-            elif curr_fut_regime == "NEUTRAL":
-                s_fut = 0.65
-            elif abs_flag == "BEARISH_ABSORPTION":
-                s_fut = 0.75
-            elif curr_fut_regime == "SHORT_COVERING":
-                s_fut = 0.30
-            else:  # LONG_BUILDUP
-                s_fut = 0.10
+        # ----------------------------------------------------------------------
+        # 1. Pillar 1: Advanced DEX Capital Deployment & Elasticity (Weight 0.30)
+        # ----------------------------------------------------------------------
+        w_dex = getattr(self.config, "consensus_dex_weight", 0.30)
+        s_dex = 0.50
+        if self.latest_macro_dex:
+            snap = self.latest_macro_dex
+            regime = snap.absorption_regime
+            bias = snap.macro_directional_bias
+            inj = snap.active_delta_injection_cr
+            dex_z = snap.dex_zscore
+            e_abs = snap.absorption_elasticity
+            fortress_s = snap.fortress_support_strike
+            fortress_r = snap.fortress_resistance_strike
+            target_strike_dex = snap.strikes.get(target_k)
 
-        # 2. Sub-Score: Cluster PCR Dominance (Weight 0.20)
-        w_cluster = 0.20
+            if zone_type == "SUPPORT":  # Looking to BUY_CALL
+                if regime in ("BULLISH_ABSORPTION", "TRUE_BULLISH_EXPANSION"):
+                    s_dex = 1.00
+                elif bias == "BULLISH" and (inj >= 100.0 or dex_z >= 0.20):
+                    s_dex = 0.95
+                elif bias == "BULLISH":
+                    s_dex = 0.85
+                elif inj >= 150.0:
+                    s_dex = 0.80
+                elif target_k == fortress_s or (target_strike_dex and target_strike_dex.net_writer_dex_cr > 0):
+                    s_dex = 0.85
+                elif regime == "BALANCED_CHOP":
+                    s_dex = 0.60
+                elif regime in ("BEARISH_ABSORPTION", "TRUE_BEARISH_EXPANSION") or bias == "BEARISH":
+                    s_dex = 0.15
+                else:
+                    s_dex = 0.50
+
+                # Elasticity bonus: If price is rigid (|e_abs| <= 0.05) with positive capital injection
+                if abs(e_abs) <= 0.05 and inj > 0:
+                    s_dex = min(1.0, s_dex + 0.10)
+            else:  # RESISTANCE (Looking to BUY_PUT)
+                if regime in ("BEARISH_ABSORPTION", "TRUE_BEARISH_EXPANSION"):
+                    s_dex = 1.00
+                elif bias == "BEARISH" and (inj <= -100.0 or dex_z <= -0.20):
+                    s_dex = 0.95
+                elif bias == "BEARISH":
+                    s_dex = 0.85
+                elif inj <= -150.0:
+                    s_dex = 0.80
+                elif target_k == fortress_r or (target_strike_dex and target_strike_dex.net_writer_dex_cr < 0):
+                    s_dex = 0.85
+                elif regime == "BALANCED_CHOP":
+                    s_dex = 0.60
+                elif regime in ("BULLISH_ABSORPTION", "TRUE_BULLISH_EXPANSION") or bias == "BULLISH":
+                    s_dex = 0.15
+                else:
+                    s_dex = 0.50
+
+                # Elasticity bonus: If price is rigid (|e_abs| <= 0.05) with negative capital injection
+                if abs(e_abs) <= 0.05 and inj < 0:
+                    s_dex = min(1.0, s_dex + 0.10)
+        elif self.latest_strike_matrix and target_k in self.latest_strike_matrix.strikes:
+            s_prof = self.latest_strike_matrix.strikes[target_k]
+            if zone_type == "SUPPORT":
+                if s_prof.role == "BULLISH_DEFENSE_FLOOR" or s_prof.dominance_score >= 1.25:
+                    s_dex = 0.85
+                elif s_prof.pe_oi > s_prof.ce_oi:
+                    s_dex = 0.75
+                else:
+                    s_dex = 0.50
+            else:
+                if s_prof.role == "RESISTANCE_CEILING" or s_prof.dominance_score <= 0.80:
+                    s_dex = 0.85
+                elif s_prof.ce_oi > s_prof.pe_oi:
+                    s_dex = 0.75
+                else:
+                    s_dex = 0.50
+        elif self.latest_cluster_metrics:
+            cpcr = float(self.latest_cluster_metrics.get("cluster_pcr", 1.0))
+            if zone_type == "SUPPORT" and cpcr >= 1.25:
+                s_dex = 0.80
+            elif zone_type == "RESISTANCE" and cpcr <= 0.80:
+                s_dex = 0.80
+            else:
+                s_dex = 0.50
+        else:
+            s_dex = 0.50
+
+        # ----------------------------------------------------------------------
+        # 2. Pillar 2: Advanced IV Dynamics & High-IV Seller Absorption (Weight 0.25)
+        # ----------------------------------------------------------------------
+        w_iv = getattr(self.config, "consensus_iv_weight", 0.25)
+        active_comp = comp_verdict or self.latest_strike_verdict
+        if active_comp is None and hasattr(self, "strike_memory_engine") and self.strike_memory_engine.get_visit_count(target_k) >= 2:
+            prior_s = self.strike_memory_engine.get_prior_benchmark_snapshot(target_k)
+            curr_s = self.strike_memory_engine.get_latest_snapshot(target_k)
+            if prior_s and curr_s:
+                active_comp = self.strike_memory_engine.compare_strike_snapshots(curr_s, prior_s)
+        iv_verdict = self.iv_fear_engine.evaluate_iv_score(
+            zone_type=zone_type,
+            spot_price=spot_price,
+            strike=target_k,
+            comp_verdict=active_comp,
+            chain_data=chain_data
+        )
+        s_iv = iv_verdict.score
+        self.latest_iv_verdict = iv_verdict
+
+        # ----------------------------------------------------------------------
+        # 3. Pillar 3: Multi-Strike Cluster PCR Dominance (Weight 0.25)
+        # ----------------------------------------------------------------------
+        w_cluster = getattr(self.config, "consensus_cluster_weight", 0.25)
         cluster_pcr = float(self.latest_cluster_metrics.get("cluster_pcr", 1.0))
         if zone_type == "SUPPORT":
             if cluster_pcr >= 1.25:
@@ -851,8 +956,10 @@ class NiftyDualEngineRunner:
             else:
                 s_cluster = 0.15
 
-        # 3. Sub-Score: Session Thesis Alignment (Weight 0.20)
-        w_thesis = 0.20
+        # ----------------------------------------------------------------------
+        # 4. Pillar 4: Session Thesis Alignment (Weight 0.20)
+        # ----------------------------------------------------------------------
+        w_thesis = getattr(self.config, "consensus_thesis_weight", 0.20)
         if not self.session_lifecycle.is_thesis_locked:
             s_thesis = 0.70  # Neutral baseline before thesis lock
         else:
@@ -864,57 +971,12 @@ class NiftyDualEngineRunner:
             else:
                 s_thesis = 0.20
 
-        # 4. Sub-Score: GEX / DEX Adaptive Conviction (Weight 0.15)
-        w_gex = 0.15
-        if self.latest_gex_dex:
-            p_conv = self.latest_gex_dex.p_bullish_conviction if option_type == "CE" else self.latest_gex_dex.p_bearish_conviction
-            s_gex = min(1.0, max(0.0, p_conv))
-        else:
-            s_gex = 0.50
-
-        # 5. Sub-Score: Macro DEX Capital Injection & Absorption Elasticity (Weight 0.20)
-        w_macro_dex = 0.20
-        if self.latest_macro_dex:
-            snap = self.latest_macro_dex
-            regime = snap.absorption_regime
-            bias = snap.macro_directional_bias
-            inj = snap.active_delta_injection_cr
-
-            if zone_type == "SUPPORT":  # Looking to BUY_CALL
-                if regime in ("BULLISH_ABSORPTION", "TRUE_BULLISH_EXPANSION"):
-                    s_macro_dex = 1.0
-                elif bias == "BULLISH":
-                    s_macro_dex = 0.85
-                elif inj >= 150.0:
-                    s_macro_dex = 0.75
-                elif regime == "BALANCED_CHOP":
-                    s_macro_dex = 0.55
-                elif regime in ("BEARISH_ABSORPTION", "TRUE_BEARISH_EXPANSION") or bias == "BEARISH":
-                    s_macro_dex = 0.15
-                else:
-                    s_macro_dex = 0.40
-            else:  # RESISTANCE (Looking to BUY_PUT)
-                if regime in ("BEARISH_ABSORPTION", "TRUE_BEARISH_EXPANSION"):
-                    s_macro_dex = 1.0
-                elif bias == "BEARISH":
-                    s_macro_dex = 0.85
-                elif inj <= -150.0:
-                    s_macro_dex = 0.75
-                elif regime == "BALANCED_CHOP":
-                    s_macro_dex = 0.55
-                elif regime in ("BULLISH_ABSORPTION", "TRUE_BULLISH_EXPANSION") or bias == "BULLISH":
-                    s_macro_dex = 0.15
-                else:
-                    s_macro_dex = 0.40
-        else:
-            s_macro_dex = 0.50
-
+        # Master Bayesian Consensus Formula (Futures Compass removed)
         total_consensus = (
-            (w_fut * s_fut) +
+            (w_dex * s_dex) +
+            (w_iv * s_iv) +
             (w_cluster * s_cluster) +
-            (w_thesis * s_thesis) +
-            (w_gex * s_gex) +
-            (w_macro_dex * s_macro_dex)
+            (w_thesis * s_thesis)
         )
         total_consensus = round(total_consensus, 4)
 
@@ -930,21 +992,25 @@ class NiftyDualEngineRunner:
             conviction_tier = "REJECTED"
 
         summary = (
-            f"Consensus={total_consensus:.1%} [Fut({s_fut:.2f})*0.25 + "
-            f"PCR({s_cluster:.2f})*0.20 + Thesis({s_thesis:.2f})*0.20 + "
-            f"GEX({s_gex:.2f})*0.15 + MacroDEX({s_macro_dex:.2f})*0.20]"
+            f"Consensus={total_consensus:.1%} [DEX({s_dex:.2f})*{w_dex:.2f} + "
+            f"IV({s_iv:.2f})*{w_iv:.2f} + PCR({s_cluster:.2f})*{w_cluster:.2f} + "
+            f"Thesis({s_thesis:.2f})*{w_thesis:.2f}]"
         )
+
+        p_conv = min(1.0, max(0.0, self.latest_gex_dex.p_bullish_conviction if (self.latest_gex_dex and option_type == "CE") else (self.latest_gex_dex.p_bearish_conviction if self.latest_gex_dex else 0.50)))
 
         return InstitutionalConsensusVerdict(
             approved=approved,
             direction=direction,
             consensus_score=total_consensus,
             conviction_tier=conviction_tier,
-            futures_score=s_fut,
+            dex_score=s_dex,
+            iv_score=s_iv,
             cluster_score=s_cluster,
             thesis_score=s_thesis,
-            gex_score=s_gex,
-            macro_dex_score=s_macro_dex,
+            futures_score=0.0,
+            gex_score=p_conv,
+            macro_dex_score=s_dex,
             hard_veto_reason=None if approved else f"Consensus score {total_consensus:.1%} < {thresh:.0%} threshold",
             telemetry_summary=summary
         )
@@ -1261,7 +1327,7 @@ class NiftyDualEngineRunner:
             p_conv = 0.50
 
             if use_consensus:
-                consensus = self.evaluate_institutional_consensus(zone_type, spot_price)
+                consensus = self.evaluate_institutional_consensus(zone_type, spot_price, strike=zone_level)
                 if not consensus.approved:
                     logger.warning(
                         f"[CONSENSUS GATE VETO] {direction} at {zone_level:.1f} rejected: "
@@ -1598,11 +1664,14 @@ class NiftyDualEngineRunner:
             flip_val = self.latest_gex_dex.zero_gamma_flip if self.latest_gex_dex else 0.0
 
             logger.info("=" * 75)
+            dex_str = f"WriterDEX=Rs. {self.latest_macro_dex.net_writer_dex_cr:,.0f} Cr, Z={self.latest_macro_dex.dex_zscore:+.1f}, Regime={self.latest_macro_dex.absorption_regime}" if self.latest_macro_dex else "BALANCED_CHOP"
+            iv_str = self.latest_iv_verdict.telemetry_summary if self.latest_iv_verdict else "NORMAL_STABLE"
             logger.info(
                 f"[GATE AUDIT: ALL GATES QUALIFIED FOR DIRECT INSTITUTIONAL EXECUTION]\n"
                 f"  [PASS] Single-Pass Consensus      : {'PASS (' + consensus.telemetry_summary + ')' if (use_consensus and consensus) else 'N/A'}\n"
                 f"  [PASS] Institutional Zone Entry   : PASS ({cand['source']}: {zone_level:.1f} | Spot={spot_price:.2f} | Dist={cand['dist']:+.1f} pts | Buffer=+/-{zone_buffer:.1f} pts)\n"
-                f"  [PASS] Futures Compass Regime     : PASS ({curr_fut_regime})\n"
+                f"  [PASS] DEX Capital Deployment     : PASS ({dex_str})\n"
+                f"  [PASS] IV Dynamics & Absorption   : PASS ({iv_str})\n"
                 f"  [PASS] Cluster Dominance Status   : PASS (Cluster PCR={self.latest_cluster_metrics.get('cluster_pcr', 1.0):.2f})\n"
                 f"  [PASS] Session Thesis Alignment   : PASS (Directive={directive_str})\n"
                 f"  [PASS] GEX / DEX Exposure Check   : PASS (Spot {spot_price:.1f} vs Flip {flip_val:.1f} | Conviction={p_conv:.1%})\n"

@@ -403,16 +403,20 @@ class InstitutionalConsensusVerdict:
     """
     Unified Single-Pass Institutional Consensus Gate Result.
     Replaces fragmented directional gates with a single Bayesian consensus.
+    Incorporates Advanced DEX (30%), IV Dynamics & Fear Absorption (25%),
+    Cluster PCR (25%), and Session Thesis (20%).
     """
     approved: bool
     direction: str                     # "BUY_CALL" or "BUY_PUT"
-    consensus_score: float             # [0.0, 1.0]: >= 0.60 qualified
-    conviction_tier: str               # "HIGH_CONVICTION" (>=0.75), "NORMAL_CONVICTION" (>=0.60), "REJECTED"
-    futures_score: float               # [0.0, 1.0]
-    cluster_score: float               # [0.0, 1.0]
-    thesis_score: float                # [0.0, 1.0]
-    gex_score: float                   # [0.0, 1.0]
-    macro_dex_score: float = 0.50      # [0.0, 1.0] Macro DEX capital injection & absorption score
+    consensus_score: float             # [0.0, 1.0]: >= 0.75 qualified
+    conviction_tier: str               # "HIGH_CONVICTION" (>=0.80), "NORMAL_CONVICTION" (>=0.75), "REJECTED"
+    dex_score: float = 0.50            # [0.0, 1.0] Advanced DEX Macro & Strike-level Capital Flow (Weight 30%)
+    iv_score: float = 0.50             # [0.0, 1.0] Advanced IV & High-IV Seller Absorption (Weight 25%)
+    cluster_score: float = 0.50        # [0.0, 1.0] Multi-Strike Cluster PCR Dominance (Weight 25%)
+    thesis_score: float = 0.50         # [0.0, 1.0] Institutional Session Thesis Alignment (Weight 20%)
+    futures_score: float = 0.0         # Deprecated/informative only (0% weight)
+    gex_score: float = 0.50            # [0.0, 1.0] Gamma Exposure state & Flip barrier
+    macro_dex_score: float = 0.50      # [0.0, 1.0] Macro DEX capital injection score
     hard_veto_reason: Optional[str] = None
     telemetry_summary: str = ""
 
@@ -497,6 +501,7 @@ class StrikeZoneSnapshot:
     ce_open: float = 0.0
     ce_close: float = 0.0
     ce_vwap: float = 0.0
+    ce_iv: float = 14.0                    # Implied Volatility for CE (%)
 
     pe_ltp: float = 0.0
     pe_high: float = 0.0
@@ -504,6 +509,9 @@ class StrikeZoneSnapshot:
     pe_open: float = 0.0
     pe_close: float = 0.0
     pe_vwap: float = 0.0
+    pe_iv: float = 14.0                    # Implied Volatility for PE (%)
+    strike_iv_skew: float = 0.0            # PE_IV - CE_IV
+    atm_iv: float = 14.0                   # (CE_IV + PE_IV) / 2.0
 
     # Vector 2: Open Interest & Capital Distribution
     ce_total_oi: float = 0.0
@@ -564,6 +572,14 @@ class StrikeComparisonVerdict:
 
     microstructure_absorption_flag: str = "NONE" # "BUYER_ABSORPTION", "SELLER_ABSORPTION", "NONE"
     dex_capital_shift_cr: float = 0.0      # Net DEX shift since prior visit
+
+    # Vector 5: Advanced IV Dynamics & High-IV Seller Absorption
+    adverse_iv: float = 0.0                # Current adverse option IV (%)
+    adverse_iv_shift: float = 0.0          # ΔIV_adverse = IV(t2) - IV(t1)
+    target_iv: float = 0.0                 # Current target option IV (%)
+    target_iv_shift: float = 0.0           # ΔIV_target = IV(t2) - IV(t1)
+    seller_high_iv_absorption: bool = False # True if adverse tested high with elevated IV and was rejected by sellers
+    iv_summary: str = ""                   # Descriptive telemetry of IV state
 
     verdict: str = "STANDBY"               # "CONFIRMED_BULLISH_ABSORPTION", "CONFIRMED_BEARISH_ABSORPTION",
                                            # "TRUE_BREAKOUT_IN_PROGRESS", "CONTESTED_NEUTRAL", "FIRST_TOUCH_BENCHMARK"
