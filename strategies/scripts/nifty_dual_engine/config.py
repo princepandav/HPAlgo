@@ -261,5 +261,15 @@ class EngineConfig:
     option_rejection_min_pullback_pts: float = 2.0      # Minimum pullback from high in 1m candle (>= 2.0 pts)
     option_high_test_tolerance_pts: float = 1.5         # Tolerance for option to test past high (High >= PastHigh - 1.5 pts)
 
+    # --------------------------------------------------------------------------
+    # Module 19: Unified Strike-Centric Memory Architecture (SCMA)
+    # --------------------------------------------------------------------------
+    enable_strike_memory_engine: bool = True            # Historical state tracking per 50-pt round strike node
+    strike_zone_buffer_pts: float = 10.0                # Active strike zone threshold (|Spot - K| <= 10.0 pts)
+    strike_snapshot_min_interval_sec: float = 15.0      # Minimum seconds between sequential snapshots at same strike
+    strike_revisit_min_elapsed_sec: float = 25.0        # Minimum seconds elapsed to consider a visit a true retest
+    strike_marginal_doi_min_threshold: float = 25000.0  # Minimum ΔOI difference to establish marginal writer dominance
+    strike_target_opt_max_expansion_pts: float = 2.5    # Maximum option price expansion above zone low for entry
+
 
 

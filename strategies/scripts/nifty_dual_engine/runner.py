@@ -52,7 +52,9 @@ try:
         InstitutionalConsensusVerdict,
         StrikeProfile,
         StrikeMatrixSnapshot,
-        OptionRejectionVerdict
+        OptionRejectionVerdict,
+        StrikeZoneSnapshot,
+        StrikeComparisonVerdict
     )
     from .futures_engine import FuturesPriceOIEngine
     from .fuel_engine import ConsolidationFuelEngine
@@ -66,6 +68,7 @@ try:
     from .option_depth_engine import OptionDepthMicrostructureEngine
     from .dex_macro_engine import MacroDEXEngine, MacroDEXSnapshot
     from .strike_matrix_engine import StrikeMatrixEngine
+    from .strike_memory_engine import StrikeMemoryEngine
 except ImportError:
     from config import EngineConfig
     from models import (
@@ -83,7 +86,9 @@ except ImportError:
         InstitutionalConsensusVerdict,
         StrikeProfile,
         StrikeMatrixSnapshot,
-        OptionRejectionVerdict
+        OptionRejectionVerdict,
+        StrikeZoneSnapshot,
+        StrikeComparisonVerdict
     )
     from futures_engine import FuturesPriceOIEngine
     from fuel_engine import ConsolidationFuelEngine
@@ -97,6 +102,7 @@ except ImportError:
     from option_depth_engine import OptionDepthMicrostructureEngine
     from dex_macro_engine import MacroDEXEngine, MacroDEXSnapshot
     from strike_matrix_engine import StrikeMatrixEngine
+    from strike_memory_engine import StrikeMemoryEngine
 
 # Ensure Windows stdout/stderr safely handles unicode characters
 if hasattr(sys.stdout, "reconfigure"):
@@ -185,6 +191,10 @@ class NiftyDualEngineRunner:
         self.strike_matrix_engine = StrikeMatrixEngine(self.config)
         self.latest_strike_matrix: Optional[StrikeMatrixSnapshot] = None
 
+        # Module 19: Unified Strike-Centric Memory Architecture (SCMA)
+        self.strike_memory_engine = StrikeMemoryEngine(self.config)
+        self.latest_strike_verdict: Optional[StrikeComparisonVerdict] = None
+
         # Decoupled 3M Strategic Background Worker & Atomic Snapshot Swapper
         self._strategic_lock = threading.Lock()
         self._strategic_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="3M_StrategicWorker")
@@ -230,10 +240,12 @@ class NiftyDualEngineRunner:
         self.gex_dex_engine.reset_session()
         self.macro_dex_engine.reset_session()
         self.strike_matrix_engine.reset_session()
+        self.strike_memory_engine.reset_session()
         self.session_lifecycle.reset_session(now.strftime("%Y-%m-%d"))
         self.latest_gex_dex = None
         self.latest_macro_dex = None
         self.latest_strike_matrix = None
+        self.latest_strike_verdict = None
         self.latest_cluster_metrics = {"cluster_pcr": 1.0, "atm_pcr": 1.0}
         self.zone_entry_cooldowns.clear()
         self.latest_strategic_snapshot = None
@@ -1147,6 +1159,65 @@ class NiftyDualEngineRunner:
                             "key": r1_key
                         })
 
+        # 2E. Strike-Centric Memory Architecture (Module 19)
+        # Proactively maps candidate retest zones whenever Spot is within buffer of ANY round strike K
+        if getattr(self.config, "enable_strike_memory_engine", True) and hasattr(self, "strike_memory_engine"):
+            near_k, k_dist, in_k_zone = self.strike_memory_engine.find_active_strike_node(spot_price, buffer_pts=zone_buffer)
+            if in_k_zone and near_k is not None:
+                k_role = "CONTESTED_NEUTRAL"
+                if self.latest_strike_matrix and near_k in self.latest_strike_matrix.strikes:
+                    k_role = self.latest_strike_matrix.strikes[near_k].role
+
+                if k_role == "BULLISH_DEFENSE_FLOOR" and is_dir_thesis_allowed("BUY_CALL"):
+                    mem_key = f"STRIKE_MEMORY_SUPPORT_{int(near_k)}"
+                    already_covered = any(int(c["level"]) == int(near_k) and c["zone_type"] == "SUPPORT" for c in candidate_zones)
+                    if not already_covered and not is_zone_on_cooldown(mem_key):
+                        candidate_zones.append({
+                            "source": "STRIKE_CENTRIC_MEMORY",
+                            "zone_type": "SUPPORT",
+                            "level": near_k,
+                            "dist": k_dist,
+                            "anchor": None,
+                            "key": mem_key
+                        })
+                elif k_role == "RESISTANCE_CEILING" and is_dir_thesis_allowed("BUY_PUT"):
+                    mem_key = f"STRIKE_MEMORY_RESISTANCE_{int(near_k)}"
+                    already_covered = any(int(c["level"]) == int(near_k) and c["zone_type"] == "RESISTANCE" for c in candidate_zones)
+                    if not already_covered and not is_zone_on_cooldown(mem_key):
+                        candidate_zones.append({
+                            "source": "STRIKE_CENTRIC_MEMORY",
+                            "zone_type": "RESISTANCE",
+                            "level": near_k,
+                            "dist": k_dist,
+                            "anchor": None,
+                            "key": mem_key
+                        })
+                elif k_role == "CONTESTED_NEUTRAL":
+                    if is_dir_thesis_allowed("BUY_CALL") and k_dist >= -4.0:
+                        mem_key = f"STRIKE_MEMORY_SUPPORT_{int(near_k)}"
+                        already_covered = any(int(c["level"]) == int(near_k) and c["zone_type"] == "SUPPORT" for c in candidate_zones)
+                        if not already_covered and not is_zone_on_cooldown(mem_key):
+                            candidate_zones.append({
+                                "source": "STRIKE_CENTRIC_MEMORY",
+                                "zone_type": "SUPPORT",
+                                "level": near_k,
+                                "dist": k_dist,
+                                "anchor": None,
+                                "key": mem_key
+                            })
+                    elif is_dir_thesis_allowed("BUY_PUT") and k_dist <= 4.0:
+                        mem_key = f"STRIKE_MEMORY_RESISTANCE_{int(near_k)}"
+                        already_covered = any(int(c["level"]) == int(near_k) and c["zone_type"] == "RESISTANCE" for c in candidate_zones)
+                        if not already_covered and not is_zone_on_cooldown(mem_key):
+                            candidate_zones.append({
+                                "source": "STRIKE_CENTRIC_MEMORY",
+                                "zone_type": "RESISTANCE",
+                                "level": near_k,
+                                "dist": k_dist,
+                                "anchor": None,
+                                "key": mem_key
+                            })
+
         if not candidate_zones:
             return None
 
@@ -1434,6 +1505,67 @@ class NiftyDualEngineRunner:
                             )
 
             # ------------------------------------------------------------------
+            # Gate 4D: Strike-Centric Memory Architecture & Differential Verification (Module 19)
+            # Whenever Spot re-tests a round strike node, capture the immutable snapshot S(K, t2)
+            # and compare with prior visit benchmark S(K, t1).
+            # ------------------------------------------------------------------
+            comp_verdict = None
+            if getattr(self.config, "enable_strike_memory_engine", True) and hasattr(self, "strike_memory_engine"):
+                strike_k = float(round(zone_level / getattr(self.config, "strike_step", 50.0)) * getattr(self.config, "strike_step", 50.0))
+                clean_exp = str(self.weekly_expiry).replace("-", "").upper() if self.weekly_expiry else ""
+                ce_sym = f"NIFTY{clean_exp}{int(strike_k)}CE"
+                pe_sym = f"NIFTY{clean_exp}{int(strike_k)}PE"
+
+                ce_depth_snap = self.data_feed.get_option_depth_quote(ce_sym)
+                pe_depth_snap = self.data_feed.get_option_depth_quote(pe_sym)
+
+                ce_oi_data = {"oi": float(ce_depth_snap.get("oi", 0.0)), "doi": 0.0}
+                pe_oi_data = {"oi": float(pe_depth_snap.get("oi", 0.0)), "doi": 0.0}
+                if self.latest_strike_matrix and strike_k in self.latest_strike_matrix.strikes:
+                    s_prof = self.latest_strike_matrix.strikes[strike_k]
+                    ce_oi_data = {"oi": s_prof.ce_oi, "doi": s_prof.ce_change_oi}
+                    pe_oi_data = {"oi": s_prof.pe_oi, "doi": s_prof.pe_change_oi}
+
+                call_dex_val = 0.0
+                put_dex_val = 0.0
+                if self.latest_macro_dex and strike_k in self.latest_macro_dex.strikes:
+                    mdex = self.latest_macro_dex.strikes[strike_k]
+                    call_dex_val = mdex.call_dex_cr
+                    put_dex_val = mdex.put_dex_cr
+
+                curr_strike_snap = self.strike_memory_engine.capture_snapshot(
+                    strike=strike_k,
+                    timestamp=timestamp,
+                    spot_price=spot_price,
+                    ce_depth_quote=ce_depth_snap,
+                    pe_depth_quote=pe_depth_snap,
+                    ce_oi_data=ce_oi_data,
+                    pe_oi_data=pe_oi_data,
+                    strike_call_dex_cr=call_dex_val,
+                    strike_put_dex_cr=put_dex_val,
+                    futures_quote=self.data_feed.get_futures_quote(),
+                    futures_regime=curr_fut_regime,
+                    futures_abs_flag=abs_flag,
+                    futures_cvd=0.0
+                )
+
+                if self.strike_memory_engine.get_visit_count(strike_k) >= 2:
+                    comp_verdict = self.strike_memory_engine.compare_strike_snapshots(curr_strike_snap)
+                    self.latest_strike_verdict = comp_verdict
+
+                    if comp_verdict.verdict == "TRUE_BREAKOUT_IN_PROGRESS":
+                        logger.warning(
+                            f"[GATE 4D VETO: RUNAWAY BREAKOUT] {direction} at {zone_level:.1f} vetoed by Strike Memory: "
+                            f"{comp_verdict.reason}"
+                        )
+                        continue
+                    elif comp_verdict.approved:
+                        logger.info(
+                            f"[GATE 4D PASS: STRIKE ABSORPTION CONFIRMED] {direction} approved at {zone_level:.1f}: "
+                            f"{comp_verdict.reason}"
+                        )
+
+            # ------------------------------------------------------------------
             # All Gates Passed: Risk Clamping & Pure 1:3 Target Sizing
             # ------------------------------------------------------------------
             dist_pts = max(5.0, abs(spot_price - zone_level))
@@ -1448,7 +1580,10 @@ class NiftyDualEngineRunner:
             stop_loss_price = round(depth_profile.ltp - clamped_sl, 2)
             target_price = round(depth_profile.ltp + target_3r_pts, 2)
 
-            if anchor and anchor.is_absorption_reversal_active:
+            if comp_verdict and comp_verdict.approved and comp_verdict.conviction == "HIGH_CONVICTION":
+                conviction_str = "HIGH_PROBABILITY"
+                retest_state_str = "STRIKE_MEMORY_ABSORPTION_BURST"
+            elif anchor and anchor.is_absorption_reversal_active:
                 conviction_str = "HIGH_PROBABILITY"
                 retest_state_str = "INSTITUTIONAL_ABSORPTION_BURST"
             elif use_consensus and consensus:
@@ -1473,7 +1608,8 @@ class NiftyDualEngineRunner:
                 f"  [PASS] GEX / DEX Exposure Check   : PASS (Spot {spot_price:.1f} vs Flip {flip_val:.1f} | Conviction={p_conv:.1%})\n"
                 f"  [PASS] L2 Microstructure Gate     : PASS (Spread={depth_profile.spread:.2f} pts, Imb={depth_profile.depth_imbalance:+.1%}, Top2Ask={depth_profile.top2_ask_qty:,.0f} qty, Slip={depth_profile.estimated_slippage_pts:.2f} pts)\n"
                 f"  [PASS] Option Zone Low Retest Gate: PASS (LTP={depth_profile.ltp:.2f} <= Low={zone_opt_low:.2f} + Margin)\n"
-                f"  [PASS] Option High Rejection Gate : PASS ({rejection_verdict.verdict if rejection_verdict else 'BYPASS_NO_BENCHMARK'})"
+                f"  [PASS] Option High Rejection Gate : PASS ({rejection_verdict.verdict if rejection_verdict else 'BYPASS_NO_BENCHMARK'})\n"
+                f"  [PASS] Strike Memory Differential : PASS ({comp_verdict.verdict if comp_verdict else 'INITIAL_BENCHMARK_RECORDED'})"
             )
             logger.info("=" * 75)
 
