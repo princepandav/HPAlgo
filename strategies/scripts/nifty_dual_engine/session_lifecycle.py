@@ -613,41 +613,7 @@ class SessionLifecycleEngine:
         cluster_metrics: Optional[Dict[str, Any]] = None
     ) -> Tuple[bool, str]:
         """
-        Confirmation Gate: Verifies incoming signal against the Dynamic Strike Territory and Session Thesis.
-        Prevents buying against local or macro institutional market maker flow.
+        Permissive execution: Thesis directional lock removed.
+        Trade direction is governed dynamically by Open Interest Strike Zones.
         """
-        is_put = direction.upper() in ("BUY_PUT", "BUY_PE", "PUT", "PE")
-        is_call = direction.upper() in ("BUY_CALL", "BUY_CE", "CALL", "CE")
-
-        # 1. Strike-Level Dynamic Territory Check (Highest Granularity)
-        if strike is not None and spot_price is not None:
-            territory = self.evaluate_strike_territory(
-                strike=strike,
-                spot_price=spot_price,
-                strike_matrix=strike_matrix,
-                cluster_metrics=cluster_metrics
-            )
-            if territory.territory_type == "HEAVY_PUT_WRITER_ZONE" and is_put:
-                return False, (
-                    f"DYNAMIC_THESIS_VETO: Strike {int(strike)} is a HEAVY_PUT_WRITER_ZONE "
-                    f"(PCR={territory.strike_pcr:.2f}, D={territory.dominance_score:.2f}). "
-                    f"All PUT entries strictly blocked into Put Writer Fortress!"
-                )
-            if territory.territory_type == "HEAVY_CALL_WRITER_ZONE" and is_call:
-                return False, (
-                    f"DYNAMIC_THESIS_VETO: Strike {int(strike)} is a HEAVY_CALL_WRITER_ZONE "
-                    f"(PCR={territory.strike_pcr:.2f}, D={territory.dominance_score:.2f}). "
-                    f"All CALL entries strictly blocked into Call Writer Fortress!"
-                )
-
-        # 2. Macro Session Thesis Check (Fallback / Global)
-        if not self.thesis or not self.thesis.is_locked:
-            return True, "THESIS_WARMUP: Permissive execution during warmup."
-
-        if self.thesis.strategy_directive == "ONLY_BUY_CALLS" and is_put:
-            return False, f"THESIS_VETO: Global Thesis is {self.thesis.regime} (Dominance: {self.thesis.dominant_party}). All PUT entries blocked."
-
-        if self.thesis.strategy_directive == "ONLY_BUY_PUTS" and is_call:
-            return False, f"THESIS_VETO: Global Thesis is {self.thesis.regime} (Dominance: {self.thesis.dominant_party}). All CALL entries blocked."
-
-        return True, "THESIS_CONFIRMED: Trade aligns with institutional stance."
+        return True, "THESIS_REMOVED: Trade direction governed dynamically by strike zone Open Interest."

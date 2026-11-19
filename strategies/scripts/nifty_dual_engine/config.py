@@ -212,13 +212,13 @@ class EngineConfig:
     consensus_qualification_threshold: float = 0.75 # Minimum 75% consensus to qualify trade entry (User required: >= 75-80%)
     high_conviction_consensus_threshold: float = 0.80 # 80%+ consensus triggers High Conviction tier
     enable_futures_hard_contradiction_veto: bool = False # Disabled: Futures compass is replaced by advanced DEX & IV
-    require_thesis_lock_for_entry: bool = True    # Prohibit pre-09:30 trade execution until Institutional Thesis is locked
+    require_thesis_lock_for_entry: bool = False   # Disabled: Direction governed purely by strike zone, not static thesis
 
-    # Consensus Component Weights (Total = 1.00): Zero dependency on inaccurate Futures Compass
-    consensus_dex_weight: float = 0.30            # Advanced DEX Macro & Strike-level Capital Flow (30%)
-    consensus_iv_weight: float = 0.25             # Advanced IV Dynamics & High-IV Seller Absorption (25%)
-    consensus_cluster_weight: float = 0.25        # Multi-Strike Cluster PCR Dominance (25%)
-    consensus_thesis_weight: float = 0.20         # Institutional Session Thesis Alignment (20%)
+    # Consensus Component Weights (Total = 1.00): Zero dependency on inaccurate Futures Compass or static Thesis
+    consensus_dex_weight: float = 0.35            # Advanced DEX Macro & Strike-level Capital Flow (35%)
+    consensus_iv_weight: float = 0.35             # Advanced IV Dynamics & High-IV Seller Absorption (35%)
+    consensus_cluster_weight: float = 0.30        # Multi-Strike Cluster PCR Dominance (30%)
+    consensus_thesis_weight: float = 0.00         # Removed: No static directional lock (0%)
 
     # Module 14B: Option-First Polarity Inversion & Institutional Absorption Engine
     enable_option_confirmed_polarity: bool = True     # Require option breakout & zero absorption for polarity inversion
@@ -227,12 +227,13 @@ class EngineConfig:
     enable_absorption_reversal_setups: bool = True     # Flag absorption failure at past high as a high-probability reversal setup
 
     # Module 14C: Option Zone Low Retest & Liquidity Absorption Gate
-    enable_option_zone_low_retest_gate: bool = True   # Option must trade at or near its zone low created at pivot
+    enable_option_zone_low_retest_gate: bool = False  # Disabled: Replaced by strict 1m option high rejection & seller absorption
     option_zone_low_max_margin_pts: float = 2.5       # Maximum allowable distance above zone low to prevent chasing
 
     # Module 14D: Round Strike Zone & Thesis Trend Expansion Architecture
+    enable_candle_anchors: bool = False               # Disabled: Eliminate lagging decimal candle swing anchors
     enable_round_strike_zones: bool = True            # Align institutional fortress zones to round strike numbers (multiples of strike_step)
-    enable_thesis_prefilter_candidate_zones: bool = True # Discard counter-thesis zones at discovery (no BUY_PUT in ONLY_BUY_CALLS)
+    enable_thesis_prefilter_candidate_zones: bool = False # Disabled: Thesis directional lock removed
     zone_evaluation_cooldown_sec: float = 30.0        # Cooldown after evaluating a candidate zone to prevent 250ms tick log spam
 
     # --------------------------------------------------------------------------
@@ -263,7 +264,7 @@ class EngineConfig:
     strike_matrix_radius: int = 15                      # Radius of strikes above and below ATM to analyze (15 = 31 strikes)
     strike_dominance_min_ratio: float = 1.35            # D(K) >= 1.35 confirms Bullish Defense; <= 0.75 confirms Resistance
     enable_option_high_rejection_gate: bool = True      # 1-minute candle option high rejection verification
-    option_rejection_min_wick_ratio: float = 0.45       # Minimum upper wick ratio on breakout option (>= 45%)
+    option_rejection_min_wick_ratio: float = 0.35       # Minimum upper wick ratio on breakout option (>= 35%)
     option_rejection_min_pullback_pts: float = 2.0      # Minimum pullback from high in 1m candle (>= 2.0 pts)
     option_high_test_tolerance_pts: float = 1.5         # Tolerance for option to test past high (High >= PastHigh - 1.5 pts)
 

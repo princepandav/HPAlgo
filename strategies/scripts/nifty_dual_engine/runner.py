@@ -368,31 +368,33 @@ class NiftyDualEngineRunner:
         # 1. Fetch Option Chain
         spot_ltp, chain = self.data_feed.get_option_chain(self.weekly_expiry, strike_count=10, with_greeks=True)
 
-        # 2. Pivot Anchor Discovery (Phase 2)
-        discovered_anchor = self.sweep_engine.update_3m_anchor_scan(
-            timestamp, spot_open, spot_high, spot_low, spot_close, chain,
-            option_bar_resolver=self.resolve_option_bar_at_pivot
-        )
-        if discovered_anchor:
-            is_ref = getattr(discovered_anchor, "is_refined", False)
-            tag = "ANCHOR REFINED" if is_ref else "ANCHOR DISCOVERED"
-            tgt_type = "PE" if discovered_anchor.zone_type == "RESISTANCE" else "CE"
-            method_desc = getattr(discovered_anchor, "pricing_source", "CONTEMPORANEOUS_CLAMPED")
-            logger.info("=" * 70)
-            logger.info(
-                f"[{tag}] {discovered_anchor.zone_type} at Strike {discovered_anchor.strike:.0f} {tgt_type}\n"
-                f"  - Spot Pivot Level : {discovered_anchor.s_past:.2f} (Pivot Time: {discovered_anchor.t_past.strftime('%H:%M:%S')} IST)\n"
-                f"  - Time-Anchored Opt: High={discovered_anchor.p_past_high:.2f} | Low={discovered_anchor.p_past_low:.2f} | Source={method_desc}\n"
-                f"  - Strike Defense   : OI={discovered_anchor.oi_w_past:,.0f} contracts\n"
-                f"  - Total Pool Status: {len(self.sweep_engine.anchors)} active fortress anchor(s) in memory:"
+        # 2. Pivot Anchor Discovery (Phase 2 - Disabled when enable_candle_anchors is False)
+        discovered_anchor = None
+        if getattr(self.config, "enable_candle_anchors", False):
+            discovered_anchor = self.sweep_engine.update_3m_anchor_scan(
+                timestamp, spot_open, spot_high, spot_low, spot_close, chain,
+                option_bar_resolver=self.resolve_option_bar_at_pivot
             )
-            for idx, a in enumerate(self.sweep_engine.anchors.values(), 1):
-                tgt = "PE" if a.zone_type == "RESISTANCE" else "CE"
+            if discovered_anchor:
+                is_ref = getattr(discovered_anchor, "is_refined", False)
+                tag = "ANCHOR REFINED" if is_ref else "ANCHOR DISCOVERED"
+                tgt_type = "PE" if discovered_anchor.zone_type == "RESISTANCE" else "CE"
+                method_desc = getattr(discovered_anchor, "pricing_source", "CONTEMPORANEOUS_CLAMPED")
+                logger.info("=" * 70)
                 logger.info(
-                    f"    [{idx}] {a.zone_type:<10} | Spot={a.s_past:.2f} | Strike={a.strike:.0f} {tgt} "
-                    f"| OptHigh={a.p_past_high:.2f} | Formed={a.t_past.strftime('%H:%M')} IST"
+                    f"[{tag}] {discovered_anchor.zone_type} at Strike {discovered_anchor.strike:.0f} {tgt_type}\n"
+                    f"  - Spot Pivot Level : {discovered_anchor.s_past:.2f} (Pivot Time: {discovered_anchor.t_past.strftime('%H:%M:%S')} IST)\n"
+                    f"  - Time-Anchored Opt: High={discovered_anchor.p_past_high:.2f} | Low={discovered_anchor.p_past_low:.2f} | Source={method_desc}\n"
+                    f"  - Strike Defense   : OI={discovered_anchor.oi_w_past:,.0f} contracts\n"
+                    f"  - Total Pool Status: {len(self.sweep_engine.anchors)} active fortress anchor(s) in memory:"
                 )
-            logger.info("=" * 70)
+                for idx, a in enumerate(self.sweep_engine.anchors.values(), 1):
+                    tgt = "PE" if a.zone_type == "RESISTANCE" else "CE"
+                    logger.info(
+                        f"    [{idx}] {a.zone_type:<10} | Spot={a.s_past:.2f} | Strike={a.strike:.0f} {tgt} "
+                        f"| OptHigh={a.p_past_high:.2f} | Formed={a.t_past.strftime('%H:%M')} IST"
+                    )
+                logger.info("=" * 70)
 
         # 3. Component 1: Futures Price-OI State & 10-Point Order Flow Footprint (Phase 3)
         fut_q = self.data_feed.get_futures_quote()
@@ -413,7 +415,7 @@ class NiftyDualEngineRunner:
         if pruned_count > 0:
             logger.info(f"[*] Memory Hygiene: Pruned {pruned_count} stale/inactive anchor(s) from memory.")
 
-        if getattr(self.config, "enable_polarity_inversion", True):
+        if getattr(self.config, "enable_candle_anchors", False) and getattr(self.config, "enable_polarity_inversion", True):
             inversions, absorption_reversals = self.sweep_engine.evaluate_polarity_inversion(
                 spot_price=spot_close,
                 current_time=timestamp,
@@ -733,30 +735,8 @@ class NiftyDualEngineRunner:
                     telemetry_summary="Hard Veto: Zero Gamma Flip Breached"
                 )
 
-        # Check Hard Veto 2: Session Thesis & Dynamic Strike Territory Contradiction
-        thesis_allowed, thesis_reason = self.session_lifecycle.is_trade_allowed_by_thesis(
-            f"BUY_{option_type}",
-            spot_price=spot_price,
-            strike=target_k,
-            strike_matrix=self.latest_strike_matrix,
-            cluster_metrics=self.latest_cluster_metrics
-        )
-        if not thesis_allowed and (self.session_lifecycle.is_thesis_locked or "DYNAMIC_THESIS_VETO" in thesis_reason):
-            return InstitutionalConsensusVerdict(
-                approved=False,
-                direction=direction,
-                consensus_score=0.0,
-                conviction_tier="REJECTED",
-                dex_score=0.0,
-                iv_score=0.0,
-                cluster_score=0.0,
-                thesis_score=0.0,
-                futures_score=0.0,
-                gex_score=0.0,
-                macro_dex_score=0.0,
-                hard_veto_reason=f"Institutional Thesis Veto: {thesis_reason}",
-                telemetry_summary="Hard Veto: Session Thesis Contradiction"
-            )
+        # Hard Veto 2: Session Thesis directional lock removed by design.
+        # Trade direction is governed purely by Open Interest Strike Zones (Support -> BUY_CALL, Resistance -> BUY_PUT).
 
         # Check Hard Veto 3: Macro DEX Divergence (Module 16 Institutional Lie Detector)
         if getattr(self.config, "enable_macro_dex_engine", True):
@@ -963,45 +943,13 @@ class NiftyDualEngineRunner:
                 s_cluster = 0.15
 
         # ----------------------------------------------------------------------
-        # 4. Pillar 4: Session Thesis & Dynamic Strike Territory (Weight 0.20)
+        # Master Bayesian Consensus Formula (Zero Thesis & Zero Futures Dependence)
+        # Weights: DEX (35%), IV Seller Absorption (35%), Multi-Strike Cluster PCR (30%)
         # ----------------------------------------------------------------------
-        w_thesis = getattr(self.config, "consensus_thesis_weight", 0.20)
-        strike_profile = self.session_lifecycle.evaluate_strike_territory(
-            strike=target_k,
-            spot_price=spot_price,
-            strike_matrix=self.latest_strike_matrix,
-            cluster_metrics=self.latest_cluster_metrics
-        )
-
-        if strike_profile.territory_type == "HEAVY_PUT_WRITER_ZONE":
-            if option_type == "CE":
-                s_thesis = 1.00  # Perfect alignment with dynamic Put writer floor
-            else:
-                s_thesis = 0.00  # Direct contradiction (buying put into put fortress)
-        elif strike_profile.territory_type == "HEAVY_CALL_WRITER_ZONE":
-            if option_type == "PE":
-                s_thesis = 1.00  # Perfect alignment with dynamic Call writer ceiling
-            else:
-                s_thesis = 0.00  # Direct contradiction (buying call into call fortress)
-        else:
-            # Contested strike corridor: evaluate against macro session thesis
-            if not self.session_lifecycle.is_thesis_locked:
-                s_thesis = 0.70  # Neutral baseline before thesis lock
-            else:
-                directive = self.session_lifecycle.thesis.strategy_directive if self.session_lifecycle.thesis else "ACTIVE"
-                if (option_type == "CE" and "CALL" in directive) or (option_type == "PE" and "PUT" in directive):
-                    s_thesis = 0.95
-                elif "BOTH" in directive or directive in ("RANGE_BOUND_TWO_WAY", "ACTIVE"):
-                    s_thesis = 0.80
-                else:
-                    s_thesis = 0.20
-
-        # Master Bayesian Consensus Formula (Futures Compass removed)
         total_consensus = (
             (w_dex * s_dex) +
             (w_iv * s_iv) +
-            (w_cluster * s_cluster) +
-            (w_thesis * s_thesis)
+            (w_cluster * s_cluster)
         )
         total_consensus = round(total_consensus, 4)
 
@@ -1018,8 +966,7 @@ class NiftyDualEngineRunner:
 
         summary = (
             f"Consensus={total_consensus:.1%} [DEX({s_dex:.2f})*{w_dex:.2f} + "
-            f"IV({s_iv:.2f})*{w_iv:.2f} + PCR({s_cluster:.2f})*{w_cluster:.2f} + "
-            f"Thesis({s_thesis:.2f})*{w_thesis:.2f}]"
+            f"IV({s_iv:.2f})*{w_iv:.2f} + PCR({s_cluster:.2f})*{w_cluster:.2f}]"
         )
 
         p_conv = min(1.0, max(0.0, self.latest_gex_dex.p_bullish_conviction if (self.latest_gex_dex and option_type == "CE") else (self.latest_gex_dex.p_bearish_conviction if self.latest_gex_dex else 0.50)))
@@ -1032,7 +979,7 @@ class NiftyDualEngineRunner:
             dex_score=s_dex,
             iv_score=s_iv,
             cluster_score=s_cluster,
-            thesis_score=s_thesis,
+            thesis_score=1.0,
             futures_score=0.0,
             gex_score=p_conv,
             macro_dex_score=s_dex,
@@ -1080,27 +1027,9 @@ class NiftyDualEngineRunner:
         if self.active_position and self.active_position.active:
             return None
 
-        # Pre-Thesis Lock Gate: Prohibit entries before the 09:30-09:33 institutional thesis is locked
-        if getattr(self.config, "require_thesis_lock_for_entry", True) and not self.session_lifecycle.is_thesis_locked:
-            return None
-
         # Dynamic zone buffer scaled with 1m Spot ATR
         zone_buffer = self.get_dynamic_zone_buffer()
-        use_round_strikes = getattr(self.config, "enable_round_strike_zones", True)
         eval_cooldown_sec = getattr(self.config, "zone_evaluation_cooldown_sec", 30.0)
-
-        # Helper to check if a trade direction aligns with the locked session thesis and dynamic strike territory
-        def is_dir_thesis_allowed(direction_str: str, strike_lvl: Optional[float] = None) -> bool:
-            if not getattr(self.config, "enable_thesis_prefilter_candidate_zones", True):
-                return True
-            allowed, _ = self.session_lifecycle.is_trade_allowed_by_thesis(
-                direction_str,
-                spot_price=spot_price,
-                strike=strike_lvl,
-                strike_matrix=self.latest_strike_matrix,
-                cluster_metrics=self.latest_cluster_metrics
-            )
-            return allowed
 
         # Helper to check zone evaluation cooldown (throttles repetitive 250ms tick logging)
         def is_zone_on_cooldown(z_key: str) -> bool:
@@ -1109,232 +1038,129 @@ class NiftyDualEngineRunner:
                 return False
             return (timestamp - last_t).total_seconds() < eval_cooldown_sec
 
-        # 2. Discover Candidate Institutional Fortress Zones
+        # 2. Discover Candidate Institutional Fortress Strike Zones
+        # In Nifty, institutional liquidity operates at 50-point Round Strike Numbers.
+        # Support and Resistance are dynamically defined by Open Interest (Total OI + Change in OI).
         candidate_zones: List[Dict[str, Any]] = []
 
-        # 2A. Active 3M Swing Anchors (Aligned to Round Strike Numbers)
-        for anchor in self.sweep_engine.anchors.values():
-            if not anchor.active:
-                continue
+        # If strike matrix not yet built, attempt immediate chain evaluation
+        if getattr(self.config, "enable_strike_matrix_engine", True) and not self.latest_strike_matrix:
+            try:
+                spot_ltp_q, chain_q = self.data_feed.get_option_chain(self.weekly_expiry, strike_count=10, with_greeks=True)
+                if chain_q:
+                    self.latest_strike_matrix = self.strike_matrix_engine.evaluate_chain(
+                        timestamp=timestamp,
+                        spot_price=spot_price,
+                        weekly_chain=chain_q,
+                        zone_buffer=zone_buffer
+                    )
+            except Exception:
+                pass
 
-            # In Nifty, institutional liquidity & hedging operate at round strike numbers (multiples of strike_step)
-            step = getattr(self.config, "strike_step", 50.0)
-            strike_lvl = float(anchor.strike) if (use_round_strikes and getattr(anchor, "strike", 0) > 0) else anchor.s_past
-            if use_round_strikes and step > 0:
-                strike_lvl = round(strike_lvl / step) * step
-            dist = spot_price - strike_lvl
-
-            if abs(dist) <= zone_buffer:
-                zone_type = anchor.zone_type
-
-                # Dynamic Strike Territory Validation (Module 18/20 Institutional Defence)
-                strike_prof = self.session_lifecycle.evaluate_strike_territory(
-                    strike=strike_lvl,
-                    spot_price=spot_price,
-                    strike_matrix=self.latest_strike_matrix,
-                    cluster_metrics=self.latest_cluster_metrics
-                )
-
-                # Territory correction: If Put writers are defending this strike, it CANNOT be a resistance ceiling!
-                if strike_prof.territory_type == "HEAVY_PUT_WRITER_ZONE" and zone_type == "RESISTANCE":
-                    if spot_price >= (strike_lvl - zone_buffer):
-                        zone_type = "SUPPORT"
-                    else:
-                        continue
-                elif strike_prof.territory_type == "HEAVY_CALL_WRITER_ZONE" and zone_type == "SUPPORT":
-                    if spot_price <= (strike_lvl + zone_buffer):
-                        zone_type = "RESISTANCE"
-                    else:
-                        continue
-                elif use_round_strikes:
-                    # Role reversal: If Spot decisively trades above a resistance strike, it inverts to Support floor
-                    if spot_price >= (strike_lvl + 15.0) and zone_type == "RESISTANCE":
-                        zone_type = "SUPPORT"
-                    elif spot_price <= (strike_lvl - 15.0) and zone_type == "SUPPORT":
-                        zone_type = "RESISTANCE"
-
-                opt_type = "CE" if zone_type == "SUPPORT" else "PE"
-                direction = "BUY_CALL" if opt_type == "CE" else "BUY_PUT"
-
-                # Pre-filter against thesis directive & dynamic strike territory (never log/evaluate BUY_PUT when strike is HEAVY_PUT_WRITER_ZONE)
-                if not is_dir_thesis_allowed(direction, strike_lvl=strike_lvl):
-                    continue
-
-                zone_key = f"ANCHOR_{zone_type}_{int(strike_lvl)}"
-                if is_zone_on_cooldown(zone_key):
-                    continue
-
-                src_label = "ABSORPTION_REVERSAL" if anchor.is_absorption_reversal_active else "3M_ANCHOR"
-                candidate_zones.append({
-                    "source": src_label,
-                    "zone_type": zone_type,
-                    "level": strike_lvl,
-                    "dist": dist,
-                    "anchor": anchor,
-                    "key": zone_key
-                })
-
-        # 2B. Session Thesis Fortress Boundaries (Support & Resistance)
-        if self.session_lifecycle.is_thesis_locked and self.session_lifecycle.thesis:
-            thesis = self.session_lifecycle.thesis
-            # Support Fortress
-            supp_dist = spot_price - thesis.fortress_support_strike
-            if abs(supp_dist) <= zone_buffer:
-                if is_dir_thesis_allowed("BUY_CALL", strike_lvl=thesis.fortress_support_strike):
-                    supp_key = f"THESIS_SUPPORT_{int(thesis.fortress_support_strike)}"
-                    if not is_zone_on_cooldown(supp_key):
-                        candidate_zones.append({
-                            "source": "SESSION_THESIS",
-                            "zone_type": "SUPPORT",
-                            "level": thesis.fortress_support_strike,
-                            "dist": supp_dist,
-                            "anchor": None,
-                            "key": supp_key
-                        })
-            # Resistance Fortress
-            res_dist = spot_price - thesis.fortress_resistance_strike
-            if abs(res_dist) <= zone_buffer:
-                if is_dir_thesis_allowed("BUY_PUT", strike_lvl=thesis.fortress_resistance_strike):
-                    res_key = f"THESIS_RESISTANCE_{int(thesis.fortress_resistance_strike)}"
-                    if not is_zone_on_cooldown(res_key):
-                        candidate_zones.append({
-                            "source": "SESSION_THESIS",
-                            "zone_type": "RESISTANCE",
-                            "level": thesis.fortress_resistance_strike,
-                            "dist": res_dist,
-                            "anchor": None,
-                            "key": res_key
-                        })
-
-        # 2C. Dynamic Round Strike Retest Zones (Strike-to-Strike Trend Expansion)
-        # Nifty moves between 50-point round strike corridors. In a locked trend, any round strike
-        # retested in alignment with thesis direction acts as an institutional liquidity zone.
-        if use_round_strikes and self.session_lifecycle.is_thesis_locked and self.session_lifecycle.thesis:
-            directive = self.session_lifecycle.thesis.strategy_directive
-            step = getattr(self.config, "strike_step", 50.0)
-            near_strike = round(spot_price / step) * step
-            strike_dist = spot_price - near_strike
-
-            if abs(strike_dist) <= zone_buffer:
-                # If Bullish trend: retesting strike from above (spot >= near_strike - 4.0) acts as Support
-                if "CALL" in directive and strike_dist >= -4.0 and is_dir_thesis_allowed("BUY_CALL", strike_lvl=near_strike):
-                    dyn_key = f"DYNAMIC_STRIKE_SUPPORT_{int(near_strike)}"
-                    already_covered = any(int(c["level"]) == int(near_strike) and c["zone_type"] == "SUPPORT" for c in candidate_zones)
-                    if not already_covered and not is_zone_on_cooldown(dyn_key):
-                        candidate_zones.append({
-                            "source": "DYNAMIC_ROUND_STRIKE",
-                            "zone_type": "SUPPORT",
-                            "level": near_strike,
-                            "dist": strike_dist,
-                            "anchor": None,
-                            "key": dyn_key
-                        })
-                # If Bearish trend: retesting strike from below (spot <= near_strike + 4.0) acts as Resistance
-                elif "PUT" in directive and strike_dist <= 4.0 and is_dir_thesis_allowed("BUY_PUT", strike_lvl=near_strike):
-                    dyn_key = f"DYNAMIC_STRIKE_RESISTANCE_{int(near_strike)}"
-                    already_covered = any(int(c["level"]) == int(near_strike) and c["zone_type"] == "RESISTANCE" for c in candidate_zones)
-                    if not already_covered and not is_zone_on_cooldown(dyn_key):
-                        candidate_zones.append({
-                            "source": "DYNAMIC_ROUND_STRIKE",
-                            "zone_type": "RESISTANCE",
-                            "level": near_strike,
-                            "dist": strike_dist,
-                            "anchor": None,
-                            "key": dyn_key
-                        })
-
-        # 2D. Forward-Looking Predictive Strike Matrix Grid Zones (Module 18)
         if getattr(self.config, "enable_strike_matrix_engine", True) and self.latest_strike_matrix:
             matrix = self.latest_strike_matrix
-            # Tactical S1 Support
+
+            # 2A. Tactical & Fortress Support Strikes (BUY_CALL only)
+            support_candidates = set()
             if matrix.tactical_support_s1 > 0:
-                s1_dist = spot_price - matrix.tactical_support_s1
-                if abs(s1_dist) <= zone_buffer and is_dir_thesis_allowed("BUY_CALL", strike_lvl=matrix.tactical_support_s1):
-                    s1_key = f"STRIKE_MATRIX_SUPPORT_{int(matrix.tactical_support_s1)}"
-                    already_covered = any(int(c["level"]) == int(matrix.tactical_support_s1) and c["zone_type"] == "SUPPORT" for c in candidate_zones)
-                    if not already_covered and not is_zone_on_cooldown(s1_key):
+                support_candidates.add(matrix.tactical_support_s1)
+            if matrix.tactical_support_s2 > 0:
+                support_candidates.add(matrix.tactical_support_s2)
+            if matrix.fortress_support > 0:
+                support_candidates.add(matrix.fortress_support)
+            if matrix.monthly_support_strike > 0:
+                support_candidates.add(matrix.monthly_support_strike)
+
+            for s_strike in support_candidates:
+                s_dist = spot_price - s_strike
+                if abs(s_dist) <= zone_buffer:
+                    s_key = f"OI_SUPPORT_{int(s_strike)}"
+                    if not is_zone_on_cooldown(s_key):
                         candidate_zones.append({
-                            "source": "PREDICTIVE_STRIKE_MATRIX",
+                            "source": "OI_STRIKE_MATRIX",
                             "zone_type": "SUPPORT",
-                            "level": matrix.tactical_support_s1,
-                            "dist": s1_dist,
+                            "level": s_strike,
+                            "dist": s_dist,
                             "anchor": None,
-                            "key": s1_key
+                            "key": s_key
                         })
-            # Tactical R1 Resistance
+
+            # 2B. Tactical & Fortress Resistance Strikes (BUY_PUT only)
+            resistance_candidates = set()
             if matrix.tactical_resistance_r1 > 0:
-                r1_dist = spot_price - matrix.tactical_resistance_r1
-                if abs(r1_dist) <= zone_buffer and is_dir_thesis_allowed("BUY_PUT", strike_lvl=matrix.tactical_resistance_r1):
-                    r1_key = f"STRIKE_MATRIX_RESISTANCE_{int(matrix.tactical_resistance_r1)}"
-                    already_covered = any(int(c["level"]) == int(matrix.tactical_resistance_r1) and c["zone_type"] == "RESISTANCE" for c in candidate_zones)
-                    if not already_covered and not is_zone_on_cooldown(r1_key):
+                resistance_candidates.add(matrix.tactical_resistance_r1)
+            if matrix.tactical_resistance_r2 > 0:
+                resistance_candidates.add(matrix.tactical_resistance_r2)
+            if matrix.fortress_resistance > 0:
+                resistance_candidates.add(matrix.fortress_resistance)
+            if matrix.monthly_resistance_strike > 0:
+                resistance_candidates.add(matrix.monthly_resistance_strike)
+
+            for r_strike in resistance_candidates:
+                r_dist = spot_price - r_strike
+                if abs(r_dist) <= zone_buffer:
+                    r_key = f"OI_RESISTANCE_{int(r_strike)}"
+                    if not is_zone_on_cooldown(r_key):
                         candidate_zones.append({
-                            "source": "PREDICTIVE_STRIKE_MATRIX",
+                            "source": "OI_STRIKE_MATRIX",
                             "zone_type": "RESISTANCE",
-                            "level": matrix.tactical_resistance_r1,
-                            "dist": r1_dist,
+                            "level": r_strike,
+                            "dist": r_dist,
                             "anchor": None,
-                            "key": r1_key
+                            "key": r_key
                         })
 
-        # 2E. Strike-Centric Memory Architecture (Module 19)
-        # Proactively maps candidate retest zones whenever Spot is within buffer of ANY round strike K
-        if getattr(self.config, "enable_strike_memory_engine", True) and hasattr(self, "strike_memory_engine"):
-            near_k, k_dist, in_k_zone = self.strike_memory_engine.find_active_strike_node(spot_price, buffer_pts=zone_buffer)
-            if in_k_zone and near_k is not None:
-                k_role = "CONTESTED_NEUTRAL"
-                if self.latest_strike_matrix and near_k in self.latest_strike_matrix.strikes:
-                    k_role = self.latest_strike_matrix.strikes[near_k].role
-
-                if k_role == "BULLISH_DEFENSE_FLOOR" and is_dir_thesis_allowed("BUY_CALL", strike_lvl=near_k):
-                    mem_key = f"STRIKE_MEMORY_SUPPORT_{int(near_k)}"
-                    already_covered = any(int(c["level"]) == int(near_k) and c["zone_type"] == "SUPPORT" for c in candidate_zones)
-                    if not already_covered and not is_zone_on_cooldown(mem_key):
+            # 2C. Nearest Active Round Strike Node Retest
+            step = getattr(self.config, "strike_step", 50.0)
+            near_k = round(spot_price / step) * step
+            k_dist = spot_price - near_k
+            if abs(k_dist) <= zone_buffer and near_k in matrix.strikes:
+                k_prof = matrix.strikes[near_k]
+                if k_prof.role == "BULLISH_DEFENSE_FLOOR":
+                    k_key = f"OI_SUPPORT_{int(near_k)}"
+                    if not any(int(c["level"]) == int(near_k) and c["zone_type"] == "SUPPORT" for c in candidate_zones) and not is_zone_on_cooldown(k_key):
                         candidate_zones.append({
-                            "source": "STRIKE_CENTRIC_MEMORY",
+                            "source": "OI_STRIKE_MATRIX",
                             "zone_type": "SUPPORT",
                             "level": near_k,
                             "dist": k_dist,
                             "anchor": None,
-                            "key": mem_key
+                            "key": k_key
                         })
-                elif k_role == "RESISTANCE_CEILING" and is_dir_thesis_allowed("BUY_PUT", strike_lvl=near_k):
-                    mem_key = f"STRIKE_MEMORY_RESISTANCE_{int(near_k)}"
-                    already_covered = any(int(c["level"]) == int(near_k) and c["zone_type"] == "RESISTANCE" for c in candidate_zones)
-                    if not already_covered and not is_zone_on_cooldown(mem_key):
+                elif k_prof.role == "RESISTANCE_CEILING":
+                    k_key = f"OI_RESISTANCE_{int(near_k)}"
+                    if not any(int(c["level"]) == int(near_k) and c["zone_type"] == "RESISTANCE" for c in candidate_zones) and not is_zone_on_cooldown(k_key):
                         candidate_zones.append({
-                            "source": "STRIKE_CENTRIC_MEMORY",
+                            "source": "OI_STRIKE_MATRIX",
                             "zone_type": "RESISTANCE",
                             "level": near_k,
                             "dist": k_dist,
                             "anchor": None,
-                            "key": mem_key
+                            "key": k_key
                         })
-                elif k_role == "CONTESTED_NEUTRAL":
-                    if is_dir_thesis_allowed("BUY_CALL", strike_lvl=near_k) and k_dist >= -4.0:
-                        mem_key = f"STRIKE_MEMORY_SUPPORT_{int(near_k)}"
-                        already_covered = any(int(c["level"]) == int(near_k) and c["zone_type"] == "SUPPORT" for c in candidate_zones)
-                        if not already_covered and not is_zone_on_cooldown(mem_key):
-                            candidate_zones.append({
-                                "source": "STRIKE_CENTRIC_MEMORY",
-                                "zone_type": "SUPPORT",
-                                "level": near_k,
-                                "dist": k_dist,
-                                "anchor": None,
-                                "key": mem_key
-                            })
-                    elif is_dir_thesis_allowed("BUY_PUT", strike_lvl=near_k) and k_dist <= 4.0:
-                        mem_key = f"STRIKE_MEMORY_RESISTANCE_{int(near_k)}"
-                        already_covered = any(int(c["level"]) == int(near_k) and c["zone_type"] == "RESISTANCE" for c in candidate_zones)
-                        if not already_covered and not is_zone_on_cooldown(mem_key):
-                            candidate_zones.append({
-                                "source": "STRIKE_CENTRIC_MEMORY",
-                                "zone_type": "RESISTANCE",
-                                "level": near_k,
-                                "dist": k_dist,
-                                "anchor": None,
-                                "key": mem_key
-                            })
+
+        # 2D. Fallback for simulation / unit test mode if strike matrix is empty
+        if not candidate_zones and (getattr(self.config, "enable_candle_anchors", False) or not self.latest_strike_matrix):
+            for anchor in self.sweep_engine.anchors.values():
+                if not anchor.active:
+                    continue
+                step = getattr(self.config, "strike_step", 50.0)
+                strike_lvl = float(anchor.strike) if getattr(anchor, "strike", 0) > 0 else anchor.s_past
+                if step > 0:
+                    strike_lvl = round(strike_lvl / step) * step
+                dist = spot_price - strike_lvl
+                if abs(dist) <= zone_buffer:
+                    zone_key = f"ANCHOR_{anchor.zone_type}_{int(strike_lvl)}"
+                    if not is_zone_on_cooldown(zone_key):
+                        src_lbl = "ABSORPTION_REVERSAL" if anchor.is_absorption_reversal_active else "3M_ANCHOR"
+                        candidate_zones.append({
+                            "source": src_lbl,
+                            "zone_type": anchor.zone_type,
+                            "level": strike_lvl,
+                            "dist": dist,
+                            "anchor": anchor,
+                            "key": zone_key
+                        })
 
         if not candidate_zones:
             return None
@@ -1583,6 +1409,11 @@ class NiftyDualEngineRunner:
                 adv_low = float(adv_depth_q.get("low", adv_ltp))
                 adv_close = adv_ltp
 
+                # If no prior benchmark recorded yet, use live quote high as initial benchmark
+                if past_bench_high <= 0.0 and adv_high > 0.0:
+                    past_bench_high = adv_high
+                    self.strike_matrix_engine.record_option_benchmark(adverse_strike, adverse_opt_type, adv_high, timestamp)
+
                 if adv_high > 0.0 and adv_close > 0.0:
                     adv_bar = {
                         "open": adv_open,
@@ -1607,26 +1438,20 @@ class NiftyDualEngineRunner:
                         )
                         continue
 
-                    if past_bench_high > 0.0:
-                        if rejection_verdict.verdict == "HIGH_NOT_TESTED":
-                            logger.warning(
-                                f"[GATE 4C VETO: BENCHMARK NOT TESTED] {direction} at {zone_level:.1f} paused: "
-                                f"{rejection_verdict.reason} (Adverse {adverse_symbol} High={rejection_verdict.candle_high:.2f} < PastHigh={past_bench_high:.2f}). "
-                                f"Wait for option high test and rejection wick confirmation."
-                            )
-                            continue
-                        elif rejection_verdict.verdict == "NO_REJECTION":
-                            logger.warning(
-                                f"[GATE 4C VETO: NO REJECTION WICK] {direction} at {zone_level:.1f} paused: "
-                                f"{rejection_verdict.reason} (Adverse {adverse_symbol}: Wick={rejection_verdict.rejection_wick_ratio:.1%}, "
-                                f"Pullback={rejection_verdict.pullback_pts:.2f} pts). Seller absorption not yet confirmed."
-                            )
-                            continue
-                        elif rejection_verdict.verdict == "CONFIRMED_ABSORPTION_REVERSAL":
-                            logger.info(
-                                f"[GATE 4C PASS: ABSORPTION REVERSAL CONFIRMED] {direction} approved at {zone_level:.1f}: "
-                                f"{rejection_verdict.reason}"
-                            )
+                    # STRICT ENFORCEMENT: Never allow entry without verified absorption reversal!
+                    if not rejection_verdict.verified or rejection_verdict.verdict != "CONFIRMED_ABSORPTION_REVERSAL":
+                        logger.warning(
+                            f"[GATE 4C PAUSE: AWAITING REJECTION] {direction} at {zone_level:.1f} paused: "
+                            f"{rejection_verdict.reason} (Adverse {adverse_symbol}: Wick={rejection_verdict.rejection_wick_ratio:.1%}, "
+                            f"Pullback={rejection_verdict.pullback_pts:.2f} pts, Verdict={rejection_verdict.verdict}). "
+                            f"Waiting for option high test and 1-minute seller rejection wick confirmation."
+                        )
+                        continue
+                    else:
+                        logger.info(
+                            f"[GATE 4C PASS: ABSORPTION REVERSAL CONFIRMED] {direction} approved at {zone_level:.1f}: "
+                            f"{rejection_verdict.reason}"
+                        )
 
             # ------------------------------------------------------------------
             # Gate 4D: Strike-Centric Memory Architecture & Differential Verification (Module 19)
@@ -1718,7 +1543,6 @@ class NiftyDualEngineRunner:
                 retest_state_str = "DIRECT_INSTITUTIONAL_ZONE_BURST"
 
             self.trade_counter += 1
-            directive_str = self.session_lifecycle.thesis.strategy_directive if self.session_lifecycle.thesis else "ACTIVE"
             flip_val = self.latest_gex_dex.zero_gamma_flip if self.latest_gex_dex else 0.0
 
             logger.info("=" * 75)
@@ -1727,15 +1551,13 @@ class NiftyDualEngineRunner:
             logger.info(
                 f"[GATE AUDIT: ALL GATES QUALIFIED FOR DIRECT INSTITUTIONAL EXECUTION]\n"
                 f"  [PASS] Single-Pass Consensus      : {'PASS (' + consensus.telemetry_summary + ')' if (use_consensus and consensus) else 'N/A'}\n"
-                f"  [PASS] Institutional Zone Entry   : PASS ({cand['source']}: {zone_level:.1f} | Spot={spot_price:.2f} | Dist={cand['dist']:+.1f} pts | Buffer=+/-{zone_buffer:.1f} pts)\n"
+                f"  [PASS] Dynamic Strike Zone Entry  : PASS ({cand['source']}: {zone_level:.1f} | Spot={spot_price:.2f} | Dist={cand['dist']:+.1f} pts | Buffer=+/-{zone_buffer:.1f} pts -> {direction})\n"
                 f"  [PASS] DEX Capital Deployment     : PASS ({dex_str})\n"
                 f"  [PASS] IV Dynamics & Absorption   : PASS ({iv_str})\n"
                 f"  [PASS] Cluster Dominance Status   : PASS (Cluster PCR={self.latest_cluster_metrics.get('cluster_pcr', 1.0):.2f})\n"
-                f"  [PASS] Session Thesis Alignment   : PASS (Directive={directive_str})\n"
                 f"  [PASS] GEX / DEX Exposure Check   : PASS (Spot {spot_price:.1f} vs Flip {flip_val:.1f} | Conviction={p_conv:.1%})\n"
                 f"  [PASS] L2 Microstructure Gate     : PASS (Spread={depth_profile.spread:.2f} pts, Imb={depth_profile.depth_imbalance:+.1%}, Top2Ask={depth_profile.top2_ask_qty:,.0f} qty, Slip={depth_profile.estimated_slippage_pts:.2f} pts)\n"
-                f"  [PASS] Option Zone Low Retest Gate: PASS (LTP={depth_profile.ltp:.2f} <= Low={zone_opt_low:.2f} + Margin)\n"
-                f"  [PASS] Option High Rejection Gate : PASS ({rejection_verdict.verdict if rejection_verdict else 'BYPASS_NO_BENCHMARK'})\n"
+                f"  [PASS] Option High Rejection Gate : PASS ({rejection_verdict.verdict if rejection_verdict else 'VERIFIED'})\n"
                 f"  [PASS] Strike Memory Differential : PASS ({comp_verdict.verdict if comp_verdict else 'INITIAL_BENCHMARK_RECORDED'})"
             )
             logger.info("=" * 75)
@@ -2137,20 +1959,24 @@ class NiftyDualEngineRunner:
                         regime = self.futures_engine.get_recent_regimes(1)
                         regime_str = regime[0] if regime else "NEUTRAL"
 
-                        nearest_str = "None"
-                        if self.sweep_engine.anchors:
+                        corridor_str = "None"
+                        if self.latest_strike_matrix:
+                            s1 = f"{self.latest_strike_matrix.s1_strike:.0f}" if self.latest_strike_matrix.s1_strike else "N/A"
+                            r1 = f"{self.latest_strike_matrix.r1_strike:.0f}" if self.latest_strike_matrix.r1_strike else "N/A"
+                            corridor_str = f"S1={s1} | R1={r1} | Corridor={self.latest_strike_matrix.active_corridor}"
+                        elif self.sweep_engine.anchors:
                             active_anchors = [a for a in self.sweep_engine.anchors.values() if a.active]
                             if active_anchors:
                                 nearest_a = min(active_anchors, key=lambda a: abs(ltp - a.s_past))
                                 dist = ltp - nearest_a.s_past
                                 tgt = "PE" if nearest_a.zone_type == "RESISTANCE" else "CE"
-                                nearest_str = f"{nearest_a.zone_type} {nearest_a.strike:.0f}{tgt} @ {nearest_a.s_past:.1f} ({dist:+.1f} pts)"
+                                corridor_str = f"Anchor {nearest_a.zone_type} {nearest_a.strike:.0f}{tgt} ({dist:+.1f} pts)"
 
                         logger.info(
                             f"[PULSE {now.strftime('%H:%M:%S')}] Spot={ltp:.2f} "
                             f"| 1m=[O:{c1.open:.1f} H:{c1.high:.1f} L:{c1.low:.1f} C:{c1.close:.1f}] "
                             f"| Futures={regime_str} "
-                            f"| Anchors={len(self.sweep_engine.anchors)} (Nearest: {nearest_str}) "
+                            f"| Matrix: {corridor_str} "
                             f"| High-Speed Direct Zone Scanning (250ms)..."
                         )
 

@@ -157,15 +157,15 @@ def test_consensus_reconstruction_and_weights():
         enable_unified_consensus_gate=True,
         consensus_qualification_threshold=0.75,
         high_conviction_consensus_threshold=0.80,
-        consensus_dex_weight=0.30,
-        consensus_iv_weight=0.25,
-        consensus_cluster_weight=0.25,
-        consensus_thesis_weight=0.20
+        consensus_dex_weight=0.35,
+        consensus_iv_weight=0.35,
+        consensus_cluster_weight=0.30,
+        consensus_thesis_weight=0.00
     )
     runner = NiftyDualEngineRunner(config=cfg)
     runner.weekly_expiry = "19NOV26"
     runner.session_lifecycle.is_thesis_locked = True
-    runner.session_lifecycle.thesis = None  # Neutral -> s_thesis = 0.80
+    runner.session_lifecycle.thesis = None  # Thesis removed: 0% weight
     runner.latest_cluster_metrics = {"cluster_pcr": 1.65}  # Strong Put writing -> s_cluster = 1.0
 
     # Even if futures shows SHORT_BUILDUP (which previously gave s_fut=0.10 and hard vetoed Calls),
@@ -213,18 +213,17 @@ def test_consensus_reconstruction_and_weights():
     )
 
     # Expected:
-    # s_dex = 1.00 (BULLISH_ABSORPTION) -> 0.30 * 1.00 = 0.30
-    # s_iv = 0.95 (High IV absorption) -> 0.25 * 0.95 = 0.2375
-    # s_cluster = 1.00 (PCR 1.65) -> 0.25 * 1.00 = 0.25
-    # s_thesis = 0.80 -> 0.20 * 0.80 = 0.16
-    # Total Consensus = 0.30 + 0.2375 + 0.25 + 0.16 = 0.9475 (94.8%)
+    # s_dex = 1.00 (BULLISH_ABSORPTION) -> 0.35 * 1.00 = 0.35
+    # s_iv = 0.95 (High IV absorption) -> 0.35 * 0.95 = 0.3325
+    # s_cluster = 1.00 (PCR 1.65) -> 0.30 * 1.00 = 0.30
+    # Total Consensus = 0.35 + 0.3325 + 0.30 = 0.9825 (98.3%)
     assert consensus.approved is True
     assert consensus.conviction_tier == "HIGH_CONVICTION"
     assert consensus.consensus_score >= 0.85
     assert consensus.futures_score == 0.0  # Zero futures dependence
     assert "DEX" in consensus.telemetry_summary
     assert "IV" in consensus.telemetry_summary
-    print(f"  [PASS] 4: Consensus successfully evaluated without Futures Compass: {consensus.telemetry_summary}")
+    print(f"  [PASS] 4: Consensus successfully evaluated without Futures Compass or Thesis: {consensus.telemetry_summary}")
 
 
 if __name__ == "__main__":

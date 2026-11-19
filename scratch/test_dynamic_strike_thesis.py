@@ -104,16 +104,17 @@ class TestDynamicStrikeThesis(unittest.TestCase):
             }
         )
 
-        # 1. Buying PUT at 25000 (Put Fortress) -> MUST FAIL VETO
+        # 1. In the new architecture, thesis locks are removed:
+        # Trade direction is strictly governed by strike matrix candidate zone discovery (S1->BUY_CALL, R1->BUY_PUT).
+        # is_trade_allowed_by_thesis is fully permissive.
         allowed_put, reason_put = self.lifecycle.is_trade_allowed_by_thesis(
             "BUY_PUT",
             spot_price=25020.0,
             strike=25000.0,
             strike_matrix=matrix
         )
-        self.assertFalse(allowed_put)
-        self.assertIn("DYNAMIC_THESIS_VETO", reason_put)
-        self.assertIn("HEAVY_PUT_WRITER_ZONE", reason_put)
+        self.assertTrue(allowed_put)
+        self.assertIn("THESIS_REMOVED", reason_put)
 
         # 2. Buying CALL at 25000 (Put Fortress) -> MUST PASS
         allowed_call, reason_call = self.lifecycle.is_trade_allowed_by_thesis(
@@ -123,6 +124,7 @@ class TestDynamicStrikeThesis(unittest.TestCase):
             strike_matrix=matrix
         )
         self.assertTrue(allowed_call)
+        self.assertIn("THESIS_REMOVED", reason_call)
 
     def test_runner_anchor_territory_correction(self):
         """Test that runner corrects a stale RESISTANCE anchor to SUPPORT if Put writers dominate."""
