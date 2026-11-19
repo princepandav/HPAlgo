@@ -294,41 +294,63 @@ class NiftyDualEngineRunner:
         except Exception as e:
             logger.warning(f"Could not complete 09:15 overnight scan: {e}")
 
-        # Mid-Session Warmup: If started after 09:30 AM, preload historical 3m bars to seed morning anchors
+        # Mid-Session Warmup: If started after 09:30 AM
         if now.time() > dt_time(9, 30):
-            try:
-                hist_df = self.data_feed.get_spot_candles(interval="3m", days_back=1)
-                if not hist_df.empty and "close" in hist_df.columns:
-                    logger.info(f"[*] Mid-Session Warmup: Scanning {len(hist_df)} historical 3m bars for morning anchors...")
-                    if opening_chain:
-                        chain = opening_chain
-                    else:
-                        spot_ltp, chain = self.data_feed.get_option_chain(self.weekly_expiry, strike_count=10, with_greeks=True)
-                    for _, row in hist_df.iterrows():
-                        raw_t = row.get("timestamp") if "timestamp" in row else row.name
-                        bar_t = pd.to_datetime(raw_t)
-                        # Strip timezone if present so arithmetic against datetime.now() is timezone-naive
-                        if getattr(bar_t, "tzinfo", None) is not None:
-                            bar_t = bar_t.tz_localize(None)
-                        if bar_t.date() == now.date():
-                            dt_val = bar_t.to_pydatetime() if hasattr(bar_t, "to_pydatetime") else bar_t
-                            self.sweep_engine.update_3m_anchor_scan(
-                                dt_val,
-                                float(row["open"]), float(row["high"]), float(row["low"]), float(row["close"]),
-                                chain,
-                                option_bar_resolver=self.resolve_option_bar_at_pivot
+            if getattr(self.config, "enable_candle_anchors", False):
+                try:
+                    hist_df = self.data_feed.get_spot_candles(interval="3m", days_back=1)
+                    if not hist_df.empty and "close" in hist_df.columns:
+                        logger.info(f"[*] Mid-Session Warmup: Scanning {len(hist_df)} historical 3m bars for morning anchors...")
+                        if opening_chain:
+                            chain = opening_chain
+                        else:
+                            spot_ltp, chain = self.data_feed.get_option_chain(self.weekly_expiry, strike_count=10, with_greeks=True)
+                        for _, row in hist_df.iterrows():
+                            raw_t = row.get("timestamp") if "timestamp" in row else row.name
+                            bar_t = pd.to_datetime(raw_t)
+                            # Strip timezone if present so arithmetic against datetime.now() is timezone-naive
+                            if getattr(bar_t, "tzinfo", None) is not None:
+                                bar_t = bar_t.tz_localize(None)
+                            if bar_t.date() == now.date():
+                                dt_val = bar_t.to_pydatetime() if hasattr(bar_t, "to_pydatetime") else bar_t
+                                self.sweep_engine.update_3m_anchor_scan(
+                                    dt_val,
+                                    float(row["open"]), float(row["high"]), float(row["low"]), float(row["close"]),
+                                    chain,
+                                    option_bar_resolver=self.resolve_option_bar_at_pivot
+                                )
+                        logger.info(f"[+] Warmup Complete: {len(self.sweep_engine.anchors)} Anchor(s) active and ready for retest sweeps:")
+                        for idx, a in enumerate(self.sweep_engine.anchors.values(), 1):
+                            tgt = "PE" if a.zone_type == "RESISTANCE" else "CE"
+                            src = getattr(a, "pricing_source", "CLAMPED")
+                            logger.info(
+                                f"    [{idx}] {a.zone_type:<10} Strike={a.strike:.0f} {tgt} "
+                                f"| Spot={a.s_past:.2f} | OptHigh={a.p_past_high:.2f} "
+                                f"| Time={a.t_past.strftime('%H:%M')} IST | Source={src}"
                             )
-                    logger.info(f"[+] Warmup Complete: {len(self.sweep_engine.anchors)} Anchor(s) active and ready for retest sweeps:")
-                    for idx, a in enumerate(self.sweep_engine.anchors.values(), 1):
-                        tgt = "PE" if a.zone_type == "RESISTANCE" else "CE"
-                        src = getattr(a, "pricing_source", "CLAMPED")
-                        logger.info(
-                            f"    [{idx}] {a.zone_type:<10} Strike={a.strike:.0f} {tgt} "
-                            f"| Spot={a.s_past:.2f} | OptHigh={a.p_past_high:.2f} "
-                            f"| Time={a.t_past.strftime('%H:%M')} IST | Source={src}"
+                except Exception as e:
+                    logger.warning(f"Could not warm up morning anchors from history: {e}")
+            elif getattr(self.config, "enable_strike_matrix_engine", True):
+                try:
+                    logger.info("[*] Mid-Session Warmup: Initializing Forward-Looking Strike Matrix from live chain...")
+                    spot_ltp, chain = self.data_feed.get_option_chain(self.weekly_expiry, strike_count=15, with_greeks=True)
+                    if chain:
+                        self.latest_strike_matrix = self.strike_matrix_engine.evaluate_chain(
+                            timestamp=now,
+                            spot_price=spot_ltp,
+                            weekly_chain=chain,
+                            zone_buffer=self.get_dynamic_zone_buffer()
                         )
-            except Exception as e:
-                logger.warning(f"Could not warm up morning anchors from history: {e}")
+                        s1_val = getattr(self.latest_strike_matrix, "tactical_support_s1", 0.0) or getattr(self.latest_strike_matrix, "s1_strike", 0.0)
+                        r1_val = getattr(self.latest_strike_matrix, "tactical_resistance_r1", 0.0) or getattr(self.latest_strike_matrix, "r1_strike", 0.0)
+                        s1 = f"{s1_val:.0f}" if s1_val > 0 else "N/A"
+                        r1 = f"{r1_val:.0f}" if r1_val > 0 else "N/A"
+                        logger.info(
+                            f"[+] Mid-Session Strike Matrix Initialized: S1={s1} | R1={r1} | "
+                            f"Corridor={self.latest_strike_matrix.active_corridor} | Spot={spot_ltp:.2f}"
+                        )
+                except Exception as e:
+                    logger.warning(f"Could not warm up strike matrix on mid-session start: {e}")
 
     def resolve_option_bar_at_pivot(
         self,
@@ -1961,8 +1983,10 @@ class NiftyDualEngineRunner:
 
                         corridor_str = "None"
                         if self.latest_strike_matrix:
-                            s1 = f"{self.latest_strike_matrix.s1_strike:.0f}" if self.latest_strike_matrix.s1_strike else "N/A"
-                            r1 = f"{self.latest_strike_matrix.r1_strike:.0f}" if self.latest_strike_matrix.r1_strike else "N/A"
+                            s1_val = getattr(self.latest_strike_matrix, "tactical_support_s1", 0.0) or getattr(self.latest_strike_matrix, "s1_strike", 0.0)
+                            r1_val = getattr(self.latest_strike_matrix, "tactical_resistance_r1", 0.0) or getattr(self.latest_strike_matrix, "r1_strike", 0.0)
+                            s1 = f"{s1_val:.0f}" if s1_val > 0 else "N/A"
+                            r1 = f"{r1_val:.0f}" if r1_val > 0 else "N/A"
                             corridor_str = f"S1={s1} | R1={r1} | Corridor={self.latest_strike_matrix.active_corridor}"
                         elif self.sweep_engine.anchors:
                             active_anchors = [a for a in self.sweep_engine.anchors.values() if a.active]

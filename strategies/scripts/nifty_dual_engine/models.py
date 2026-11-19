@@ -486,6 +486,14 @@ class StrikeMatrixSnapshot:
     market_posture: str = "NEUTRAL"        # "BULLISH_DEFENSE", "BEARISH_CAPPING", "CHOP_RANGE"
     strikes: Dict[float, StrikeProfile] = field(default_factory=dict)
 
+    @property
+    def s1_strike(self) -> float:
+        return self.tactical_support_s1
+
+    @property
+    def r1_strike(self) -> float:
+        return self.tactical_resistance_r1
+
 
 @dataclass
 class OptionRejectionVerdict:
