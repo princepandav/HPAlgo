@@ -370,13 +370,23 @@ class StrikeMatrixEngine:
                 reason="Invalid 1m bar data or flat tick for adverse option."
             )
 
-        bar_range = max(0.5, c_high - c_low)
-        upper_wick = c_high - max(c_open, c_close)
         pullback_pts = c_high - c_close
-        wick_ratio = upper_wick / bar_range
+
+        # Detect if bar data is from Day OHLC quote (range > 15 pts or explicitly flagged)
+        is_day_quote = opt_1m_bar.get("is_day_quote", False) or (c_high - c_low) > 15.0
+
+        if is_day_quote:
+            # When evaluating from day quote, range must NOT be day_high - day_low (which can be 100+ pts!).
+            # Evaluate against local swing range around the high test and pullback.
+            local_range = max(pullback_pts * 1.25, 3.0)
+            wick_ratio = pullback_pts / local_range
+        else:
+            bar_range = max(0.5, c_high - c_low)
+            upper_wick = c_high - max(c_open, c_close)
+            wick_ratio = upper_wick / bar_range
 
         test_tol = getattr(self.config, "option_high_test_tolerance_pts", 1.5)
-        min_wick_ratio = getattr(self.config, "option_rejection_min_wick_ratio", 0.45)
+        min_wick_ratio = getattr(self.config, "option_rejection_min_wick_ratio", 0.35)
         min_pullback = getattr(self.config, "option_rejection_min_pullback_pts", 2.0)
 
         # Condition 1: Did the option reach/test its historical high benchmark?

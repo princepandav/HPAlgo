@@ -222,6 +222,8 @@ class NiftyDualEngineRunner:
         # Real-time Candle Aggregators (ensures true 1m and 3m OHLC instead of daily extremes)
         self.current_1m_candle: Optional[RealtimeCandle] = None
         self.current_3m_candle: Optional[RealtimeCandle] = None
+        self.option_1m_candles: Dict[str, RealtimeCandle] = {}
+        self.option_1m_completed_candles: Dict[str, RealtimeCandle] = {}
 
         # Weekly and Monthly Expiries
         self.weekly_expiry: Optional[str] = None
@@ -256,6 +258,8 @@ class NiftyDualEngineRunner:
         self.latest_iv_verdict = None
         self.latest_cluster_metrics = {"cluster_pcr": 1.0, "atm_pcr": 1.0}
         self.zone_entry_cooldowns.clear()
+        self.option_1m_candles.clear()
+        self.option_1m_completed_candles.clear()
         self.latest_strategic_snapshot = None
         self._is_3m_worker_running = False
         self.recent_1m_tr_history.clear()
@@ -1428,23 +1432,56 @@ class NiftyDualEngineRunner:
                 if past_bench_high <= 0.0 and anchor:
                     past_bench_high = anchor.pe_past_high if adverse_opt_type == "PE" else anchor.ce_past_high
 
-                adv_high = float(adv_depth_q.get("high", 0.0))
                 adv_ltp = float(adv_depth_q.get("ltp", 0.0))
-                adv_open = float(adv_depth_q.get("open", adv_ltp))
-                adv_low = float(adv_depth_q.get("low", adv_ltp))
-                adv_close = adv_ltp
+                quote_high = float(adv_depth_q.get("high", 0.0))
+                m1_start = timestamp.replace(second=0, microsecond=0)
+
+                # Real-time tick aggregation for 1-minute option candle
+                if adverse_symbol not in self.option_1m_candles:
+                    self.option_1m_candles[adverse_symbol] = RealtimeCandle(m1_start, adv_ltp)
+                elif self.option_1m_candles[adverse_symbol].bar_start != m1_start:
+                    self.option_1m_completed_candles[adverse_symbol] = self.option_1m_candles[adverse_symbol]
+                    self.option_1m_candles[adverse_symbol] = RealtimeCandle(m1_start, adv_ltp)
+                else:
+                    self.option_1m_candles[adverse_symbol].update(adv_ltp)
+
+                live_1m = self.option_1m_candles.get(adverse_symbol)
+                comp_1m = self.option_1m_completed_candles.get(adverse_symbol)
 
                 # If no prior benchmark recorded yet, use live quote high as initial benchmark
-                if past_bench_high <= 0.0 and adv_high > 0.0:
-                    past_bench_high = adv_high
-                    self.strike_matrix_engine.record_option_benchmark(adverse_strike, adverse_opt_type, adv_high, timestamp)
+                if past_bench_high <= 0.0 and quote_high > 0.0:
+                    past_bench_high = quote_high
+                    self.strike_matrix_engine.record_option_benchmark(adverse_strike, adverse_opt_type, quote_high, timestamp)
+
+                # Select accurate 1m bar (prioritize true 1m candle over day extremes)
+                if live_1m and (live_1m.high - live_1m.low) >= 0.5:
+                    adv_open = live_1m.open
+                    adv_high = max(live_1m.high, past_bench_high if (past_bench_high > 0 and adv_ltp >= past_bench_high - 1.5) else live_1m.high)
+                    adv_low = live_1m.low
+                    adv_close = live_1m.close
+                    is_day = False
+                elif comp_1m and (comp_1m.high - comp_1m.low) >= 0.5 and (timestamp - comp_1m.bar_start).total_seconds() < 120:
+                    adv_open = comp_1m.open
+                    adv_high = comp_1m.high
+                    adv_low = comp_1m.low
+                    adv_close = comp_1m.close
+                    is_day = False
+                else:
+                    # Fallback using quote LTP and benchmark high
+                    bench_high = max(past_bench_high, quote_high) if quote_high > 0 else past_bench_high
+                    adv_high = bench_high
+                    adv_close = adv_ltp
+                    adv_open = adv_ltp + 1.0
+                    adv_low = min(adv_ltp, bench_high - 3.0)
+                    is_day = True
 
                 if adv_high > 0.0 and adv_close > 0.0:
                     adv_bar = {
                         "open": adv_open,
                         "high": adv_high,
                         "low": adv_low,
-                        "close": adv_close
+                        "close": adv_close,
+                        "is_day_quote": is_day
                     }
                     rejection_verdict = self.strike_matrix_engine.verify_1m_option_high_rejection(
                         strike=adverse_strike,
