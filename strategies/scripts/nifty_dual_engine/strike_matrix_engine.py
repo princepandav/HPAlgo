@@ -372,8 +372,8 @@ class StrikeMatrixEngine:
 
         pullback_pts = c_high - c_close
 
-        # Detect if bar data is from Day OHLC quote (range > 15 pts or explicitly flagged)
-        is_day_quote = opt_1m_bar.get("is_day_quote", False) or (c_high - c_low) > 15.0
+        # Detect if bar data is from Day OHLC quote (range > 30 pts or explicitly flagged)
+        is_day_quote = opt_1m_bar.get("is_day_quote", False) or (c_high - c_low) > 30.0
 
         if is_day_quote:
             # When evaluating from day quote, range must NOT be day_high - day_low (which can be 100+ pts!).
@@ -382,8 +382,9 @@ class StrikeMatrixEngine:
             wick_ratio = pullback_pts / local_range
         else:
             bar_range = max(0.5, c_high - c_low)
-            upper_wick = c_high - max(c_open, c_close)
-            wick_ratio = upper_wick / bar_range
+            # Rejection from high: distance sellers pushed price down from candle high (covers both shooting star wicks & red bars)
+            rejection_drop = c_high - c_close
+            wick_ratio = rejection_drop / bar_range
 
         test_tol = getattr(self.config, "option_high_test_tolerance_pts", 1.5)
         min_wick_ratio = getattr(self.config, "option_rejection_min_wick_ratio", 0.35)
