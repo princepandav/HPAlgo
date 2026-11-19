@@ -799,9 +799,9 @@ class DualEngineDataFeed:
                     if sliced:
                         return c_ltp, sliced
 
-                # Safety cooldown: If fetched < 1.2s ago, return cached chain (sliced if possible)
+                # Safety cooldown: If fetched < 5.0s ago, return cached chain (sliced if possible)
                 # to strictly prevent back-to-back 805 rate limit breaches
-                if (now_t - c_time) < 1.2:
+                if (now_t - c_time) < min(5.0, ttl):
                     sliced = self._slice_option_chain(c_chain, c_ltp, strike_count)
                     return c_ltp, sliced if sliced else [dict(x) for x in c_chain]
 

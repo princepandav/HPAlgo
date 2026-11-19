@@ -1033,8 +1033,11 @@ class NiftyDualEngineRunner:
             if self.futures_engine.futures_history:
                 fut_vol = float(self.futures_engine.futures_history[-1].get("volume", 0.0))
             if fut_vol <= 0.0:
-                fut_q_quick = self.data_feed.get_futures_quote()
-                fut_vol = float(fut_q_quick.get("volume", 0.0))
+                cached_fut = getattr(self.data_feed, "_last_valid_fut_quote", None)
+                if cached_fut:
+                    fut_vol = float(cached_fut.get("volume", 0.0))
+            if fut_vol <= 0.0:
+                fut_vol = 5000.0  # Safe default to avoid rate-limiting broker calls in tick loop
 
         # 1. Session & Portfolio Permissions Gate
         allowed, reason = self.risk_engine.is_session_trade_allowed(

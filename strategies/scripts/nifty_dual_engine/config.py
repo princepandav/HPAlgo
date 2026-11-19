@@ -240,13 +240,13 @@ class EngineConfig:
     # Module 15: Broker Rate Limiting & High-Performance Data Feed Caching
     # --------------------------------------------------------------------------
     enable_data_feed_caching: bool = True
-    spot_quote_cache_ttl_sec: float = 1.0       # Spot NIFTY quote cache TTL (seconds)
-    futures_quote_cache_ttl_sec: float = 1.0    # Futures quote cache TTL (seconds)
-    option_depth_cache_ttl_sec: float = 1.0     # Per-symbol option depth quote cache TTL (seconds)
-    option_chain_cache_ttl_sec: float = 3.0     # Multi-strike option chain cache TTL (seconds)
-    vix_cache_ttl_sec: float = 15.0             # India VIX cache TTL (seconds)
-    broker_quote_min_interval_sec: float = 1.05 # Minimum interval between outgoing broker quote requests (Dhan limit = 1.1s)
-    broker_rate_limit_backoff_sec: float = 2.5  # Temporary backoff window on 805 / rate limit error
+    spot_quote_cache_ttl_sec: float = 1.25      # Spot NIFTY quote cache TTL (seconds)
+    futures_quote_cache_ttl_sec: float = 4.0    # Futures quote cache TTL (seconds)
+    option_depth_cache_ttl_sec: float = 1.25    # Per-symbol option depth quote cache TTL (seconds)
+    option_chain_cache_ttl_sec: float = 10.0    # Multi-strike option chain cache TTL (10s prevents 62-contract rate limits)
+    vix_cache_ttl_sec: float = 30.0             # India VIX cache TTL (seconds)
+    broker_quote_min_interval_sec: float = 1.25 # Minimum interval between outgoing broker quote requests (prevents 805 rate limit)
+    broker_rate_limit_backoff_sec: float = 4.0  # Temporary backoff window on 805 / rate limit error
 
     # --------------------------------------------------------------------------
     # Module 16: Macro DEX Structural Engine & Absorption Elasticity
