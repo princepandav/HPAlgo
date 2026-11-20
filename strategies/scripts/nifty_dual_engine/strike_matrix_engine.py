@@ -407,7 +407,7 @@ class StrikeMatrixEngine:
                 candle_high=c_high,
                 candle_close=c_close,
                 verdict="HIGH_NOT_TESTED",
-                reason=f"{opt_type} high ({c_high:.2f}) did not test past high benchmark ({past_high_benchmark:.2f})."
+                reason=f"{opt_type} high ({c_high:.2f}) has not yet reached past swing benchmark ({past_high_benchmark:.2f}). Waiting for option to trade at benchmark price."
             )
 
         # Condition 2: Is there a true breakout without rejection? (Strong close near high)

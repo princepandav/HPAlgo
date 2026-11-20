@@ -300,7 +300,7 @@ class NiftyDualEngineRunner:
 
         # Mid-Session Warmup: If started after 09:30 AM
         if now.time() > dt_time(9, 30):
-            if getattr(self.config, "enable_candle_anchors", False):
+            if getattr(self.config, "enable_candle_anchors", True) or getattr(self.config, "enable_spot_swing_matching", True):
                 try:
                     hist_df = self.data_feed.get_spot_candles(interval="3m", days_back=1)
                     if not hist_df.empty and "close" in hist_df.columns:
@@ -394,9 +394,9 @@ class NiftyDualEngineRunner:
         # 1. Fetch Option Chain
         spot_ltp, chain = self.data_feed.get_option_chain(self.weekly_expiry, strike_count=10, with_greeks=True)
 
-        # 2. Pivot Anchor Discovery (Phase 2 - Disabled when enable_candle_anchors is False)
+        # 2. Pivot Anchor Discovery (Phase 2 - Active for Spot Swing & Price Matching)
         discovered_anchor = None
-        if getattr(self.config, "enable_candle_anchors", False):
+        if getattr(self.config, "enable_candle_anchors", True) or getattr(self.config, "enable_spot_swing_matching", True):
             discovered_anchor = self.sweep_engine.update_3m_anchor_scan(
                 timestamp, spot_open, spot_high, spot_low, spot_close, chain,
                 option_bar_resolver=self.resolve_option_bar_at_pivot
@@ -1086,10 +1086,33 @@ class NiftyDualEngineRunner:
             except Exception:
                 pass
 
+        # ------------------------------------------------------------------
+        # 2A. Discover Active Spot Swing Anchors (Priority 1)
+        # Identifies recent confirmed Spot swings (Swing Highs = Resistance, Swing Lows = Support).
+        # Links the physical Spot turning point (S_past, T_past) with time-anchored option benchmarks.
+        # ------------------------------------------------------------------
+        if getattr(self.config, "enable_candle_anchors", True) or getattr(self.config, "enable_spot_swing_matching", True):
+            if hasattr(self, "sweep_engine") and self.sweep_engine.anchors:
+                active_swings = self.sweep_engine.get_active_swings_near_spot(spot_price, zone_buffer)
+                for anchor in active_swings:
+                    swing_dist = spot_price - anchor.s_past
+                    swing_key = f"SWING_{anchor.zone_type}_{int(anchor.strike)}"
+                    if not is_zone_on_cooldown(swing_key):
+                        candidate_zones.append({
+                            "source": "SPOT_SWING_ANCHOR",
+                            "zone_type": anchor.zone_type,
+                            "level": anchor.strike,
+                            "spot_level": anchor.s_past,
+                            "dist": swing_dist,
+                            "anchor": anchor,
+                            "priority": 1,
+                            "key": swing_key
+                        })
+
         if getattr(self.config, "enable_strike_matrix_engine", True) and self.latest_strike_matrix:
             matrix = self.latest_strike_matrix
 
-            # 2A. Tactical & Fortress Support Strikes (BUY_CALL only)
+            # 2B. Tactical & Fortress Support Strikes (BUY_CALL only)
             support_candidates = set()
             if matrix.tactical_support_s1 > 0:
                 support_candidates.add(matrix.tactical_support_s1)
@@ -1104,17 +1127,20 @@ class NiftyDualEngineRunner:
                 s_dist = spot_price - s_strike
                 if abs(s_dist) <= zone_buffer:
                     s_key = f"OI_SUPPORT_{int(s_strike)}"
-                    if not is_zone_on_cooldown(s_key):
-                        candidate_zones.append({
-                            "source": "OI_STRIKE_MATRIX",
-                            "zone_type": "SUPPORT",
-                            "level": s_strike,
-                            "dist": s_dist,
-                            "anchor": None,
-                            "key": s_key
-                        })
+                    if not any(int(c["level"]) == int(s_strike) and c["zone_type"] == "SUPPORT" for c in candidate_zones):
+                        if not is_zone_on_cooldown(s_key):
+                            candidate_zones.append({
+                                "source": "OI_STRIKE_MATRIX",
+                                "zone_type": "SUPPORT",
+                                "level": s_strike,
+                                "spot_level": s_strike,
+                                "dist": s_dist,
+                                "anchor": None,
+                                "priority": 2,
+                                "key": s_key
+                            })
 
-            # 2B. Tactical & Fortress Resistance Strikes (BUY_PUT only)
+            # 2C. Tactical & Fortress Resistance Strikes (BUY_PUT only)
             resistance_candidates = set()
             if matrix.tactical_resistance_r1 > 0:
                 resistance_candidates.add(matrix.tactical_resistance_r1)
@@ -1129,17 +1155,20 @@ class NiftyDualEngineRunner:
                 r_dist = spot_price - r_strike
                 if abs(r_dist) <= zone_buffer:
                     r_key = f"OI_RESISTANCE_{int(r_strike)}"
-                    if not is_zone_on_cooldown(r_key):
-                        candidate_zones.append({
-                            "source": "OI_STRIKE_MATRIX",
-                            "zone_type": "RESISTANCE",
-                            "level": r_strike,
-                            "dist": r_dist,
-                            "anchor": None,
-                            "key": r_key
-                        })
+                    if not any(int(c["level"]) == int(r_strike) and c["zone_type"] == "RESISTANCE" for c in candidate_zones):
+                        if not is_zone_on_cooldown(r_key):
+                            candidate_zones.append({
+                                "source": "OI_STRIKE_MATRIX",
+                                "zone_type": "RESISTANCE",
+                                "level": r_strike,
+                                "spot_level": r_strike,
+                                "dist": r_dist,
+                                "anchor": None,
+                                "priority": 2,
+                                "key": r_key
+                            })
 
-            # 2C. Nearest Active Round Strike Node Retest
+            # 2D. Nearest Active Round Strike Node Retest
             step = getattr(self.config, "strike_step", 50.0)
             near_k = round(spot_price / step) * step
             k_dist = spot_price - near_k
@@ -1152,8 +1181,10 @@ class NiftyDualEngineRunner:
                             "source": "OI_STRIKE_MATRIX",
                             "zone_type": "SUPPORT",
                             "level": near_k,
+                            "spot_level": near_k,
                             "dist": k_dist,
                             "anchor": None,
+                            "priority": 3,
                             "key": k_key
                         })
                 elif k_prof.role == "RESISTANCE_CEILING":
@@ -1163,12 +1194,14 @@ class NiftyDualEngineRunner:
                             "source": "OI_STRIKE_MATRIX",
                             "zone_type": "RESISTANCE",
                             "level": near_k,
+                            "spot_level": near_k,
                             "dist": k_dist,
                             "anchor": None,
+                            "priority": 3,
                             "key": k_key
                         })
 
-        # 2D. Fallback for simulation / unit test mode if strike matrix is empty
+        # 2E. Fallback for simulation / unit test mode if strike matrix is empty
         if not candidate_zones and (getattr(self.config, "enable_candle_anchors", False) or not self.latest_strike_matrix):
             for anchor in self.sweep_engine.anchors.values():
                 if not anchor.active:
@@ -1186,16 +1219,18 @@ class NiftyDualEngineRunner:
                             "source": src_lbl,
                             "zone_type": anchor.zone_type,
                             "level": strike_lvl,
+                            "spot_level": anchor.s_past,
                             "dist": dist,
                             "anchor": anchor,
+                            "priority": 1,
                             "key": zone_key
                         })
 
         if not candidate_zones:
             return None
 
-        # Sort candidate zones so the closest level to current spot is evaluated first
-        candidate_zones.sort(key=lambda c: abs(c["dist"]))
+        # Sort candidate zones: Spot Swing Anchors first (priority 1), then by proximity to current Spot
+        candidate_zones.sort(key=lambda c: (c.get("priority", 2), abs(c["dist"])))
 
         # Check recent futures regime and absorption telemetry
         recent_regimes = self.futures_engine.get_recent_regimes(1)
@@ -1428,9 +1463,17 @@ class NiftyDualEngineRunner:
                 adverse_symbol = f"NIFTY{clean_exp}{int(adverse_strike)}{adverse_opt_type}"
 
                 adv_depth_q = self.data_feed.get_option_depth_quote(adverse_symbol)
-                past_bench_high = self.strike_matrix_engine.get_option_benchmark(adverse_strike, adverse_opt_type)
-                if past_bench_high <= 0.0 and anchor:
-                    past_bench_high = anchor.pe_past_high if adverse_opt_type == "PE" else anchor.ce_past_high
+                # PRIORITY: Anchor Time-Anchored High takes precedent over generic strike benchmark!
+                past_bench_high = 0.0
+                swing_desc = ""
+                if anchor:
+                    anchor_past_h = anchor.pe_past_high if adverse_opt_type == "PE" else anchor.ce_past_high
+                    if anchor_past_h > 0.0:
+                        past_bench_high = anchor_past_h
+                        swing_desc = f" [Spot Swing={anchor.s_past:.1f} formed @ {anchor.t_past.strftime('%H:%M')} IST]"
+
+                if past_bench_high <= 0.0:
+                    past_bench_high = self.strike_matrix_engine.get_option_benchmark(adverse_strike, adverse_opt_type)
 
                 adv_ltp = float(adv_depth_q.get("ltp", 0.0))
                 quote_high = float(adv_depth_q.get("high", 0.0))
@@ -1502,17 +1545,24 @@ class NiftyDualEngineRunner:
 
                     # STRICT ENFORCEMENT: Never allow entry without verified absorption reversal!
                     if not rejection_verdict.verified or rejection_verdict.verdict != "CONFIRMED_ABSORPTION_REVERSAL":
-                        logger.warning(
-                            f"[GATE 4C PAUSE: AWAITING REJECTION] {direction} at {zone_level:.1f} paused: "
-                            f"{rejection_verdict.reason} (Adverse {adverse_symbol}: Wick={rejection_verdict.rejection_wick_ratio:.1%}, "
-                            f"Pullback={rejection_verdict.pullback_pts:.2f} pts, Verdict={rejection_verdict.verdict}). "
-                            f"Waiting for option high test and 1-minute seller rejection wick confirmation."
-                        )
+                        if rejection_verdict.verdict in ("HIGH_NOT_TESTED", "WAIT_FOR_OPTION_PRICE_MATCH"):
+                            logger.warning(
+                                f"[GATE 4C PAUSE: AWAITING OPTION MATCH] {direction} at {zone_level:.1f} paused: "
+                                f"{rejection_verdict.reason}{swing_desc} (Current {adverse_symbol}: LTP={adv_ltp:.2f}, High={rejection_verdict.candle_high:.2f} vs Benchmark={past_bench_high:.2f}). "
+                                f"Waiting for option to trade at same swing price before evaluating seller reversal."
+                            )
+                        else:
+                            logger.warning(
+                                f"[GATE 4C PAUSE: AWAITING REJECTION] {direction} at {zone_level:.1f} paused: "
+                                f"{rejection_verdict.reason}{swing_desc} (Adverse {adverse_symbol}: Wick={rejection_verdict.rejection_wick_ratio:.1%}, "
+                                f"Pullback={rejection_verdict.pullback_pts:.2f} pts, Verdict={rejection_verdict.verdict}). "
+                                f"Waiting for option high test and 1-minute seller rejection wick confirmation."
+                            )
                         continue
                     else:
                         logger.info(
                             f"[GATE 4C PASS: ABSORPTION REVERSAL CONFIRMED] {direction} approved at {zone_level:.1f}: "
-                            f"{rejection_verdict.reason}"
+                            f"{rejection_verdict.reason}{swing_desc}"
                         )
 
             # ------------------------------------------------------------------

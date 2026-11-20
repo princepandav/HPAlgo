@@ -230,8 +230,13 @@ class EngineConfig:
     enable_option_zone_low_retest_gate: bool = False  # Disabled: Replaced by strict 1m option high rejection & seller absorption
     option_zone_low_max_margin_pts: float = 2.5       # Maximum allowable distance above zone low to prevent chasing
 
-    # Module 14D: Round Strike Zone & Thesis Trend Expansion Architecture
-    enable_candle_anchors: bool = False               # Disabled: Eliminate lagging decimal candle swing anchors
+    # Module 14D: Spot Swing Architecture & Price Matching Gate
+    enable_candle_anchors: bool = True                # Enable Spot price swing anchors (Swing Highs and Swing Lows)
+    enable_spot_swing_matching: bool = True           # Match Spot price swings with time-anchored option prices
+    spot_swing_touch_buffer_pts: float = 8.0          # Distance to Spot swing level to trigger retest scan
+    option_swing_price_tolerance_pts: float = 1.5     # Tolerance for adverse option to reach past swing high
+    option_swing_min_reversal_pullback_pts: float = 2.0 # Minimum pullback to confirm seller seated at option price
+    option_swing_min_wick_ratio: float = 0.35         # Minimum rejection ratio on adverse option
     enable_round_strike_zones: bool = True            # Align institutional fortress zones to round strike numbers (multiples of strike_step)
     enable_thesis_prefilter_candidate_zones: bool = False # Disabled: Thesis directional lock removed
     zone_evaluation_cooldown_sec: float = 30.0        # Cooldown after evaluating a candidate zone to prevent 250ms tick log spam

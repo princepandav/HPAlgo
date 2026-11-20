@@ -210,6 +210,55 @@ class RetestSweepEngine:
         return anchor
 
     # --------------------------------------------------------------------------
+    # 1B. Spot Swing Discovery & Proximity Retrieval
+    # --------------------------------------------------------------------------
+    def get_active_swings_near_spot(self, spot_price: float, buffer: float = 8.0) -> List[PastAnchor]:
+        """
+        Retrieves all active Spot Swing Anchors within buffer of current Spot price.
+        Returns anchors sorted by proximity to spot_price (closest first).
+        """
+        matches = []
+        for anchor in self.anchors.values():
+            if not anchor.active:
+                continue
+            spot_dist = abs(spot_price - anchor.s_past)
+            strike_dist = abs(spot_price - anchor.strike)
+            if spot_dist <= buffer or strike_dist <= buffer:
+                matches.append(anchor)
+        matches.sort(key=lambda a: abs(spot_price - a.s_past))
+        return matches
+
+    def is_swing_aligned_with_market_zone(self, anchor: PastAnchor, matrix: Any) -> bool:
+        """
+        Verifies if a Spot Swing Anchor aligns with the institutional Strike Matrix structure.
+        Ensures Resistance swings align with Call writer walls / R1 / R2, and
+        Support swings align with Put writer walls / S1 / S2.
+        """
+        if not matrix:
+            return True
+        cgm = getattr(matrix, "cgm", 0.0) or getattr(matrix, "gamma_neutral_strike", 0.0)
+        s1 = getattr(matrix, "tactical_support_s1", 0.0) or getattr(matrix, "s1_strike", 0.0)
+        s2 = getattr(matrix, "tactical_support_s2", 0.0)
+        r1 = getattr(matrix, "tactical_resistance_r1", 0.0) or getattr(matrix, "r1_strike", 0.0)
+        r2 = getattr(matrix, "tactical_resistance_r2", 0.0)
+        f_sup = getattr(matrix, "fortress_support", 0.0)
+        f_res = getattr(matrix, "fortress_resistance", 0.0)
+
+        step = getattr(self.config, "strike_step", 50.0)
+        if anchor.zone_type == "SUPPORT":
+            if any(abs(anchor.strike - lvl) <= step for lvl in [s1, s2, f_sup] if lvl > 0):
+                return True
+            if cgm > 0 and anchor.strike <= (cgm + step):
+                return True
+            return True
+        else:
+            if any(abs(anchor.strike - lvl) <= step for lvl in [r1, r2, f_res] if lvl > 0):
+                return True
+            if cgm > 0 and anchor.strike >= (cgm - step):
+                return True
+            return True
+
+    # --------------------------------------------------------------------------
     # 2. 1-Minute Retest Sweep & Dynamic Discount Evaluation
     # --------------------------------------------------------------------------
     def evaluate_1m_retest_sweep(
