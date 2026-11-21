@@ -104,6 +104,11 @@ class PastAnchor:
     consolidation_bar_count: int = 0
     is_absorption_reversal_active: bool = False
     absorption_reversal_reason: str = ""
+    # Multi-Day Swing & Contextual Trap Filtering
+    is_fake_swing: bool = False            # True if local counter-swing inside institutional zone (e.g. resistance in support)
+    trap_type: str = "NONE"                # "NONE", "FAKE_RESISTANCE_IN_SUPPORT", "FAKE_SUPPORT_IN_RESISTANCE"
+    is_multi_day: bool = False             # True if discovered from past 2-3 sessions
+    multi_day_date: Optional[str] = None   # "YYYY-MM-DD" of formation date
 
 
 @dataclass
@@ -461,6 +466,48 @@ class StrikeProfile:
 
 
 @dataclass
+class MultiDayStrikeExtreme:
+    """
+    Tracks multi-session (2-3 days) extreme high and low turning points per 50-point round strike.
+    Stores exact timestamps and contemporaneous option prices (CE and PE) recorded at the extreme.
+    """
+    strike: float
+    # Major Lowest Low (Support Extreme)
+    lowest_spot: float = 0.0
+    lowest_spot_time: Optional[datetime] = None
+    pe_high_at_lowest: float = 0.0
+    pe_low_at_lowest: float = 0.0
+    ce_low_at_lowest: float = 0.0
+    # Major Highest High (Resistance Extreme)
+    highest_spot: float = 0.0
+    highest_spot_time: Optional[datetime] = None
+    ce_high_at_highest: float = 0.0
+    ce_low_at_highest: float = 0.0
+    pe_low_at_highest: float = 0.0
+    visit_count: int = 0
+
+
+@dataclass
+class OITimelineEvent:
+    """
+    Continuous strike matrix Open Interest timeline ledger entry.
+    Tracks chronological shifts in open interest, price action, and institutional intent across strikes.
+    """
+    timestamp: datetime
+    strike: float
+    spot_price: float
+    ce_oi: float
+    pe_oi: float
+    ce_delta_oi: float
+    pe_delta_oi: float
+    ce_ltp: float
+    pe_ltp: float
+    classification: str          # "AGGRESSIVE_PUT_WRITING", "AGGRESSIVE_CALL_WRITING", "PUT_UNWINDING_BREAKDOWN", "CALL_COVERING_BREAKOUT", "STRADDLE_VOL_ACCUMULATION", "NEUTRAL_CHOP"
+    market_implication: str      # Human/AI readable narrative of what institutions did
+    strength_score: float = 1.0  # Normalized intensity [0.0, 1.0]
+
+
+@dataclass
 class StrikeMatrixSnapshot:
     """Forward-looking predictive institutional strike matrix snapshot across the option chain."""
     timestamp: datetime
@@ -485,6 +532,7 @@ class StrikeMatrixSnapshot:
     active_corridor: str = ""              # e.g., "25300 <-> 25350"
     market_posture: str = "NEUTRAL"        # "BULLISH_DEFENSE", "BEARISH_CAPPING", "CHOP_RANGE"
     strikes: Dict[float, StrikeProfile] = field(default_factory=dict)
+    timeline_events: List[OITimelineEvent] = field(default_factory=list)
 
     @property
     def s1_strike(self) -> float:

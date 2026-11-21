@@ -302,20 +302,22 @@ class NiftyDualEngineRunner:
         if now.time() > dt_time(9, 30):
             if getattr(self.config, "enable_candle_anchors", True) or getattr(self.config, "enable_spot_swing_matching", True):
                 try:
-                    hist_df = self.data_feed.get_spot_candles(interval="3m", days_back=1)
+                    days_back = getattr(self.config, "swing_history_days", 3)
+                    hist_df = self.data_feed.get_spot_candles(interval="3m", days_back=days_back)
                     if not hist_df.empty and "close" in hist_df.columns:
-                        logger.info(f"[*] Mid-Session Warmup: Scanning {len(hist_df)} historical 3m bars for morning anchors...")
+                        logger.info(f"[*] Mid-Session Warmup: Scanning {len(hist_df)} historical 3m bars across past {days_back} days for multi-session anchors...")
                         if opening_chain:
                             chain = opening_chain
                         else:
                             spot_ltp, chain = self.data_feed.get_option_chain(self.weekly_expiry, strike_count=10, with_greeks=True)
+                        min_warmup_date = now.date() - timedelta(days=days_back)
                         for _, row in hist_df.iterrows():
                             raw_t = row.get("timestamp") if "timestamp" in row else row.name
                             bar_t = pd.to_datetime(raw_t)
                             # Strip timezone if present so arithmetic against datetime.now() is timezone-naive
                             if getattr(bar_t, "tzinfo", None) is not None:
                                 bar_t = bar_t.tz_localize(None)
-                            if bar_t.date() == now.date():
+                            if bar_t.date() >= min_warmup_date:
                                 dt_val = bar_t.to_pydatetime() if hasattr(bar_t, "to_pydatetime") else bar_t
                                 self.sweep_engine.update_3m_anchor_scan(
                                     dt_val,
@@ -323,15 +325,22 @@ class NiftyDualEngineRunner:
                                     chain,
                                     option_bar_resolver=self.resolve_option_bar_at_pivot
                                 )
-                        logger.info(f"[+] Warmup Complete: {len(self.sweep_engine.anchors)} Anchor(s) active and ready for retest sweeps:")
+                        logger.info(f"[+] Warmup Complete: {len(self.sweep_engine.anchors)} Multi-Day Anchor(s) active across {days_back} sessions:")
                         for idx, a in enumerate(self.sweep_engine.anchors.values(), 1):
                             tgt = "PE" if a.zone_type == "RESISTANCE" else "CE"
                             src = getattr(a, "pricing_source", "CLAMPED")
+                            m_tag = f" [MultiDay: {a.multi_day_date}]" if getattr(a, "is_multi_day", False) else " [Today]"
                             logger.info(
                                 f"    [{idx}] {a.zone_type:<10} Strike={a.strike:.0f} {tgt} "
                                 f"| Spot={a.s_past:.2f} | OptHigh={a.p_past_high:.2f} "
-                                f"| Time={a.t_past.strftime('%H:%M')} IST | Source={src}"
+                                f"| Time={a.t_past.strftime('%H:%M')} IST{m_tag} | Source={src}"
                             )
+                        if hasattr(self.sweep_engine, "strike_extremes") and self.sweep_engine.strike_extremes:
+                            logger.info(f"[+] Multi-Day Strike Extremes Identified ({len(self.sweep_engine.strike_extremes)} round strikes):")
+                            for k, ext in sorted(self.sweep_engine.strike_extremes.items()):
+                                low_desc = f"Lowest={ext.lowest_spot:.1f} (PE High={ext.pe_high_at_lowest:.2f})" if ext.lowest_spot > 0 else "None"
+                                high_desc = f"Highest={ext.highest_spot:.1f} (CE High={ext.ce_high_at_highest:.2f})" if ext.highest_spot > 0 else "None"
+                                logger.info(f"    - Strike {k:.0f}: {low_desc} | {high_desc}")
                 except Exception as e:
                     logger.warning(f"Could not warm up morning anchors from history: {e}")
             elif getattr(self.config, "enable_strike_matrix_engine", True):
@@ -1090,10 +1099,16 @@ class NiftyDualEngineRunner:
         # 2A. Discover Active Spot Swing Anchors (Priority 1)
         # Identifies recent confirmed Spot swings (Swing Highs = Resistance, Swing Lows = Support).
         # Links the physical Spot turning point (S_past, T_past) with time-anchored option benchmarks.
+        # Contextual Fake Swing Filter: Automatically eliminates fake resistance in support & fake support in resistance!
         # ------------------------------------------------------------------
         if getattr(self.config, "enable_candle_anchors", True) or getattr(self.config, "enable_spot_swing_matching", True):
             if hasattr(self, "sweep_engine") and self.sweep_engine.anchors:
-                active_swings = self.sweep_engine.get_active_swings_near_spot(spot_price, zone_buffer)
+                active_swings = self.sweep_engine.get_active_swings_near_spot(
+                    spot_price,
+                    zone_buffer,
+                    filter_fake_swings=getattr(self.config, "enable_fake_swing_filtering", True),
+                    matrix=self.latest_strike_matrix
+                )
                 for anchor in active_swings:
                     swing_dist = spot_price - anchor.s_past
                     swing_key = f"SWING_{anchor.zone_type}_{int(anchor.strike)}"
@@ -1470,7 +1485,17 @@ class NiftyDualEngineRunner:
                     anchor_past_h = anchor.pe_past_high if adverse_opt_type == "PE" else anchor.ce_past_high
                     if anchor_past_h > 0.0:
                         past_bench_high = anchor_past_h
-                        swing_desc = f" [Spot Swing={anchor.s_past:.1f} formed @ {anchor.t_past.strftime('%H:%M')} IST]"
+                        m_tag = f" [MultiDay: {anchor.multi_day_date}]" if getattr(anchor, "is_multi_day", False) else ""
+                        swing_desc = f" [Spot Swing={anchor.s_past:.1f} formed @ {anchor.t_past.strftime('%H:%M')} IST{m_tag}]"
+
+                # Check Multi-Day Strike Extremes (Lowest Low / Highest High per round strike)
+                ext = getattr(self.sweep_engine, "strike_extremes", {}).get(adverse_strike)
+                if ext:
+                    ext_past_h = ext.pe_high_at_lowest if adverse_opt_type == "PE" else ext.ce_high_at_highest
+                    if ext_past_h > past_bench_high:
+                        past_bench_high = ext_past_h
+                        t_str = ext.lowest_spot_time.strftime('%H:%M') if (adverse_opt_type == "PE" and ext.lowest_spot_time) else (ext.highest_spot_time.strftime('%H:%M') if ext.highest_spot_time else "")
+                        swing_desc = f" [Multi-Day Extreme Strike {adverse_strike:.0f} Peak={ext_past_h:.2f} @ {t_str} IST]"
 
                 if past_bench_high <= 0.0:
                     past_bench_high = self.strike_matrix_engine.get_option_benchmark(adverse_strike, adverse_opt_type)
@@ -1564,6 +1589,34 @@ class NiftyDualEngineRunner:
                             f"[GATE 4C PASS: ABSORPTION REVERSAL CONFIRMED] {direction} approved at {zone_level:.1f}: "
                             f"{rejection_verdict.reason}{swing_desc}"
                         )
+
+            # ------------------------------------------------------------------
+            # Gate 4C.1: Continuous Strike Matrix OI Flow Timeline Gatekeeper
+            # Real-time timeline intelligence: Check if institutional writers are
+            # actively adding margin to defend this strike or capitulating / unwinding.
+            # ------------------------------------------------------------------
+            if getattr(self.config, "enable_oi_timeline_ledger", True) and hasattr(self, "strike_matrix_engine"):
+                oi_intent = self.strike_matrix_engine.get_strike_oi_intent(zone_level)
+                classification = oi_intent.get("classification", "NEUTRAL_CHOP")
+                pe_doi = oi_intent.get("pe_delta_oi", 0.0)
+                ce_doi = oi_intent.get("ce_delta_oi", 0.0)
+
+                # At Support looking to BUY_CALL, verify Put writers are not capitulating
+                if direction == "BUY_CALL" and classification == "PUT_UNWINDING_BREAKDOWN":
+                    logger.warning(
+                        f"[GATE 4C.1 VETO: PUT UNWINDING] BUY_CALL at {zone_level:.1f} vetoed: "
+                        f"Put writers are liquidating at this strike (ΔPE_OI={pe_doi:,.0f} contracts). "
+                        f"Floor is cracking, high risk of cascade breakdown. Entry blocked."
+                    )
+                    continue
+                # At Resistance looking to BUY_PUT, verify Call writers are not covering shorts
+                elif direction == "BUY_PUT" and classification == "CALL_COVERING_BREAKOUT":
+                    logger.warning(
+                        f"[GATE 4C.1 VETO: CALL SQUEEZE] BUY_PUT at {zone_level:.1f} vetoed: "
+                        f"Call writers are covering shorts at this strike (ΔCE_OI={ce_doi:,.0f} contracts). "
+                        f"Ceiling is breaking, high risk of short-covering squeeze. Entry blocked."
+                    )
+                    continue
 
             # ------------------------------------------------------------------
             # Gate 4D: Strike-Centric Memory Architecture & Differential Verification (Module 19)

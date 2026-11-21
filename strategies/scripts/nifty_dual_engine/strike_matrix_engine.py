@@ -29,6 +29,7 @@ try:
         StrikeProfile,
         StrikeMatrixSnapshot,
         OptionRejectionVerdict,
+        OITimelineEvent,
     )
 except ImportError:
     try:
@@ -37,6 +38,7 @@ except ImportError:
             StrikeProfile,
             StrikeMatrixSnapshot,
             OptionRejectionVerdict,
+            OITimelineEvent,
         )
     except ImportError:
         from config import EngineConfig
@@ -44,6 +46,7 @@ except ImportError:
             StrikeProfile,
             StrikeMatrixSnapshot,
             OptionRejectionVerdict,
+            OITimelineEvent,
         )
 
 logger = logging.getLogger("NiftyDualEngine.StrikeMatrix")
@@ -59,17 +62,23 @@ class StrikeMatrixEngine:
         self.config = config or EngineConfig()
         # Session opening OI baselines: key = (strike, "PE"|"CE") -> opening_oi
         self.session_open_oi: Dict[Tuple[float, str], float] = {}
+        # Session opening LTP: key = (strike, "PE"|"CE") -> opening_ltp
+        self.strike_open_ltp: Dict[Tuple[float, str], float] = {}
         # Historical option price benchmarks per strike: key = strike -> {'pe_past_high': float, 'ce_past_high': float, 't': datetime}
         self.strike_benchmarks: Dict[float, Dict[str, Any]] = {}
+        # Continuous Strike Matrix OI Flow Timeline Ledger
+        self.oi_timeline: List[OITimelineEvent] = []
         # Cache for latest snapshot
         self.latest_snapshot: Optional[StrikeMatrixSnapshot] = None
 
     def reset_session(self):
         """Resets daily session tracking for a fresh trading day."""
         self.session_open_oi.clear()
+        self.strike_open_ltp.clear()
         self.strike_benchmarks.clear()
+        self.oi_timeline.clear()
         self.latest_snapshot = None
-        logger.info("[*] StrikeMatrixEngine: Session reset complete. Cleared opening OI baselines and strike benchmarks.")
+        logger.info("[*] StrikeMatrixEngine: Session reset complete. Cleared opening OI baselines, benchmarks, and OI timeline.")
 
     def record_option_benchmark(
         self,
@@ -147,6 +156,7 @@ class StrikeMatrixEngine:
         strikes_profile: Dict[float, StrikeProfile] = {}
         weekly_support_candidates: List[Tuple[float, float]] = []  # (strike, pe_oi)
         weekly_resistance_candidates: List[Tuple[float, float]] = [] # (strike, ce_oi)
+        timeline_events_batch: List[OITimelineEvent] = []
 
         min_strike = atm_strike - (radius * strike_step)
         max_strike = atm_strike + (radius * strike_step)
@@ -174,14 +184,68 @@ class StrikeMatrixEngine:
             if ce_key not in self.session_open_oi and ce_oi > 0:
                 self.session_open_oi[ce_key] = ce_oi
 
+            if pe_key not in self.strike_open_ltp and pe_ltp > 0:
+                self.strike_open_ltp[pe_key] = pe_ltp
+            if ce_key not in self.strike_open_ltp and ce_ltp > 0:
+                self.strike_open_ltp[ce_key] = ce_ltp
+
             pe_open = self.session_open_oi.get(pe_key, pe_oi)
             ce_open = self.session_open_oi.get(ce_key, ce_oi)
+            pe_open_ltp = self.strike_open_ltp.get(pe_key, pe_ltp)
+            ce_open_ltp = self.strike_open_ltp.get(ce_key, ce_ltp)
 
             pe_doi = pe_oi - pe_open
             ce_doi = ce_oi - ce_open
 
             weekly_support_candidates.append((k, pe_oi))
             weekly_resistance_candidates.append((k, ce_oi))
+
+            # ------------------------------------------------------------------
+            # Continuous Strike Matrix OI Flow Timeline Ledger
+            # ------------------------------------------------------------------
+            if getattr(self.config, "enable_oi_timeline_ledger", True):
+                classification = "NEUTRAL_CHOP"
+                implication = f"Balanced activity at {k:.0f}"
+                strength = 0.50
+
+                if pe_doi >= 5000 and pe_ltp <= (pe_open_ltp + 2.0):
+                    classification = "AGGRESSIVE_PUT_WRITING"
+                    implication = f"Put writers heavily defending floor at {k:.0f} (+{pe_doi:,.0f} contracts)"
+                    strength = min(1.0, 0.60 + (pe_doi / 50000.0))
+                elif pe_doi <= -5000 and pe_ltp > pe_open_ltp:
+                    classification = "PUT_UNWINDING_BREAKDOWN"
+                    implication = f"Put writers capitulating/unwinding floor at {k:.0f} ({pe_doi:,.0f} contracts)"
+                    strength = min(1.0, 0.60 + (abs(pe_doi) / 50000.0))
+                elif ce_doi >= 5000 and ce_ltp <= (ce_open_ltp + 2.0):
+                    classification = "AGGRESSIVE_CALL_WRITING"
+                    implication = f"Call writers heavily capping ceiling at {k:.0f} (+{ce_doi:,.0f} contracts)"
+                    strength = min(1.0, 0.60 + (ce_doi / 50000.0))
+                elif ce_doi <= -5000 and ce_ltp > ce_open_ltp:
+                    classification = "CALL_COVERING_BREAKOUT"
+                    implication = f"Call writers trapped/covering shorts at {k:.0f} ({ce_doi:,.0f} contracts)"
+                    strength = min(1.0, 0.60 + (abs(ce_doi) / 50000.0))
+                elif pe_doi > 2500 and ce_doi > 2500:
+                    classification = "STRADDLE_VOL_ACCUMULATION"
+                    implication = f"Volatility compression / two-sided writing at {k:.0f}"
+                    strength = 0.70
+
+                if classification != "NEUTRAL_CHOP" or abs(k - atm_strike) <= strike_step:
+                    ev = OITimelineEvent(
+                        timestamp=timestamp,
+                        strike=k,
+                        spot_price=spot_price,
+                        ce_oi=ce_oi,
+                        pe_oi=pe_oi,
+                        ce_delta_oi=ce_doi,
+                        pe_delta_oi=pe_doi,
+                        ce_ltp=ce_ltp,
+                        pe_ltp=pe_ltp,
+                        classification=classification,
+                        market_implication=implication,
+                        strength_score=round(strength, 2)
+                    )
+                    timeline_events_batch.append(ev)
+                    self.oi_timeline.append(ev)
 
             # ------------------------------------------------------------------
             # Compute Strike Dominance Score D(K)
@@ -304,6 +368,11 @@ class StrikeMatrixEngine:
             else:
                 posture = "STRIKE_ZONE_CONTESTED"
 
+        # Prune timeline ledger to configured capacity
+        max_events = getattr(self.config, "oi_timeline_max_events", 500)
+        if len(self.oi_timeline) > max_events:
+            self.oi_timeline = self.oi_timeline[-max_events:]
+
         snapshot = StrikeMatrixSnapshot(
             timestamp=timestamp,
             spot_price=spot_price,
@@ -323,11 +392,53 @@ class StrikeMatrixEngine:
             is_in_strike_zone=is_in_strike_zone,
             active_corridor=active_corridor,
             market_posture=posture,
-            strikes=strikes_profile
+            strikes=strikes_profile,
+            timeline_events=timeline_events_batch
         )
 
         self.latest_snapshot = snapshot
         return snapshot
+
+    def get_strike_oi_intent(self, strike: float) -> Dict[str, Any]:
+        """
+        Retrieves latest institutional OI flow intent and recent events for a given strike.
+        Provides situational awareness on whether writers are actively building floor/ceiling or capitulating.
+        """
+        strike_k = float(round(strike / self.config.strike_step) * self.config.strike_step)
+        recent = [ev for ev in reversed(self.oi_timeline) if ev.strike == strike_k]
+        if recent:
+            latest = recent[0]
+            return {
+                "strike": strike_k,
+                "classification": latest.classification,
+                "market_implication": latest.market_implication,
+                "pe_delta_oi": latest.pe_delta_oi,
+                "ce_delta_oi": latest.ce_delta_oi,
+                "strength_score": latest.strength_score,
+                "timestamp": latest.timestamp
+            }
+        # Fallback to strike profile if available
+        if self.latest_snapshot and strike_k in self.latest_snapshot.strikes:
+            prof = self.latest_snapshot.strikes[strike_k]
+            cls_name = "AGGRESSIVE_PUT_WRITING" if prof.role == "BULLISH_DEFENSE_FLOOR" else ("AGGRESSIVE_CALL_WRITING" if prof.role == "RESISTANCE_CEILING" else "NEUTRAL_CHOP")
+            return {
+                "strike": strike_k,
+                "classification": cls_name,
+                "market_implication": f"Static role={prof.role}",
+                "pe_delta_oi": prof.pe_change_oi,
+                "ce_delta_oi": prof.ce_change_oi,
+                "strength_score": 0.60,
+                "timestamp": prof.last_updated or datetime.now()
+            }
+        return {
+            "strike": strike_k,
+            "classification": "NEUTRAL_CHOP",
+            "market_implication": "No timeline data",
+            "pe_delta_oi": 0.0,
+            "ce_delta_oi": 0.0,
+            "strength_score": 0.50,
+            "timestamp": datetime.now()
+        }
 
     def verify_1m_option_high_rejection(
         self,

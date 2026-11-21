@@ -968,13 +968,14 @@ class DualEngineDataFeed:
         Filters for bars spanning [target_time - 1min, target_time + window_mins].
         Returns: {'high': ..., 'low': ..., 'open': ..., 'close': ...} or None.
         """
-        df = self.get_option_candles(symbol, interval="1m", days_back=1)
-        if df.empty or "dt" not in df.columns:
-            return None
-
         clean_time = target_time
         if getattr(clean_time, "tzinfo", None) is not None:
             clean_time = clean_time.replace(tzinfo=None)
+
+        days_back_needed = max(1, (datetime.now() - clean_time).days + 2)
+        df = self.get_option_candles(symbol, interval="1m", days_back=days_back_needed)
+        if df.empty or "dt" not in df.columns:
+            return None
 
         start_win = clean_time - timedelta(minutes=1)
         end_win = clean_time + timedelta(minutes=window_mins + 1)

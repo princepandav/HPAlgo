@@ -15,11 +15,11 @@ Governs:
 from typing import Dict, Any, List, Optional, Tuple
 from datetime import datetime
 try:
-    from .models import PastAnchor, InstitutionalAnchorSnapshot, RetestSnapshotEvaluation
+    from .models import PastAnchor, InstitutionalAnchorSnapshot, RetestSnapshotEvaluation, MultiDayStrikeExtreme
     from .config import EngineConfig
     from .gex_dex_engine import GEXDEXExposureEngine
 except ImportError:
-    from models import PastAnchor, InstitutionalAnchorSnapshot, RetestSnapshotEvaluation
+    from models import PastAnchor, InstitutionalAnchorSnapshot, RetestSnapshotEvaluation, MultiDayStrikeExtreme
     from config import EngineConfig
     from gex_dex_engine import GEXDEXExposureEngine
 
@@ -32,11 +32,13 @@ class RetestSweepEngine:
         self.gex_dex_engine = gex_dex_engine or GEXDEXExposureEngine(lot_size=self.config.lot_size)
         self.anchors: Dict[str, PastAnchor] = {}
         self.spot_3m_history: List[Dict[str, Any]] = []
+        self.strike_extremes: Dict[float, MultiDayStrikeExtreme] = {}
 
     def reset_session(self):
         """Purges anchors and 3m history at 09:15 AM."""
         self.anchors.clear()
         self.spot_3m_history.clear()
+        self.strike_extremes.clear()
 
     # --------------------------------------------------------------------------
     # 1. 3-Minute Swing Pivot Anchor Discovery
@@ -85,7 +87,7 @@ class RetestSweepEngine:
         # Anchor strike precisely matches the pivot extreme price level
         pivot_strike = round(s_past / self.config.strike_step) * self.config.strike_step
         pivot_spot_range = max(center["high"] - center["low"], right["high"] - right["low"], 5.0)
-        max_opt_swing = max(8.0, pivot_spot_range * 0.65)
+        max_opt_swing = max(15.0, pivot_spot_range * 1.0)
 
         # Extract contemporaneous option data for pivot_strike from chain (both CE and PE)
         ce_data = {}
@@ -184,9 +186,32 @@ class RetestSweepEngine:
             a.pe_past_low = pe_past_low
             if snapshot:
                 a.snapshot = snapshot
+
+            # Track Multi-Day Strike Extremes (Lowest Low & Highest High per strike)
+            if getattr(self.config, "enable_multiday_strike_extremes", True):
+                if pivot_strike not in self.strike_extremes:
+                    self.strike_extremes[pivot_strike] = MultiDayStrikeExtreme(strike=pivot_strike)
+                ext = self.strike_extremes[pivot_strike]
+                ext.visit_count += 1
+                if zone_type == "SUPPORT":
+                    if ext.lowest_spot == 0.0 or s_past <= ext.lowest_spot:
+                        ext.lowest_spot = s_past
+                        ext.lowest_spot_time = center["timestamp"]
+                        ext.pe_high_at_lowest = pe_past_high
+                        ext.pe_low_at_lowest = pe_past_low
+                        ext.ce_low_at_lowest = ce_past_low
+                else:
+                    if ext.highest_spot == 0.0 or s_past >= ext.highest_spot:
+                        ext.highest_spot = s_past
+                        ext.highest_spot_time = center["timestamp"]
+                        ext.ce_high_at_highest = ce_past_high
+                        ext.ce_low_at_highest = ce_past_low
+                        ext.pe_low_at_highest = pe_past_low
             return a
 
-        anchor_key = f"{center['timestamp'].strftime('%H:%M')}_{pivot_strike}"
+        is_multi_day = center["timestamp"].date() < timestamp.date()
+        multi_day_date = center["timestamp"].strftime("%Y-%m-%d") if is_multi_day else None
+        anchor_key = f"{center['timestamp'].strftime('%Y%m%d_%H%M')}_{int(pivot_strike)}_{zone_type}"
         anchor = PastAnchor(
             strike=pivot_strike,
             zone_type=zone_type,
@@ -204,23 +229,117 @@ class RetestSweepEngine:
             ce_past_high=ce_past_high,
             ce_past_low=ce_past_low,
             pe_past_high=pe_past_high,
-            pe_past_low=pe_past_low
+            pe_past_low=pe_past_low,
+            is_multi_day=is_multi_day,
+            multi_day_date=multi_day_date
         )
         self.anchors[anchor_key] = anchor
+
+        # Track Multi-Day Strike Extremes (Lowest Low & Highest High per strike)
+        if getattr(self.config, "enable_multiday_strike_extremes", True):
+            if pivot_strike not in self.strike_extremes:
+                self.strike_extremes[pivot_strike] = MultiDayStrikeExtreme(strike=pivot_strike)
+            ext = self.strike_extremes[pivot_strike]
+            ext.visit_count += 1
+            if zone_type == "SUPPORT":
+                if ext.lowest_spot == 0.0 or s_past <= ext.lowest_spot:
+                    ext.lowest_spot = s_past
+                    ext.lowest_spot_time = center["timestamp"]
+                    ext.pe_high_at_lowest = pe_past_high
+                    ext.pe_low_at_lowest = pe_past_low
+                    ext.ce_low_at_lowest = ce_past_low
+            else:
+                if ext.highest_spot == 0.0 or s_past >= ext.highest_spot:
+                    ext.highest_spot = s_past
+                    ext.highest_spot_time = center["timestamp"]
+                    ext.ce_high_at_highest = ce_past_high
+                    ext.ce_low_at_highest = ce_past_low
+                    ext.pe_low_at_highest = pe_past_low
         return anchor
 
     # --------------------------------------------------------------------------
-    # 1B. Spot Swing Discovery & Proximity Retrieval
+    # 1B. Spot Swing Discovery, Fake Trap Filtering & Proximity Retrieval
     # --------------------------------------------------------------------------
-    def get_active_swings_near_spot(self, spot_price: float, buffer: float = 8.0) -> List[PastAnchor]:
+    def evaluate_fake_swing_trap(self, anchor: PastAnchor, matrix: Any) -> Tuple[bool, str]:
+        """
+        Evaluates whether a swing anchor is a contextual trap.
+        - A Resistance swing inside or near a Major Support Zone is a FAKE_RESISTANCE_TRAP (bear trap/absorption).
+        - A Support swing inside or near a Major Resistance Zone is a FAKE_SUPPORT_TRAP (bull trap/distribution).
+        """
+        if not getattr(self.config, "enable_fake_swing_filtering", True) or not matrix:
+            return False, "FILTER_DISABLED"
+
+        step = getattr(self.config, "strike_step", 50.0)
+        s1 = getattr(matrix, "tactical_support_s1", 0.0) or getattr(matrix, "s1_strike", 0.0)
+        s2 = getattr(matrix, "tactical_support_s2", 0.0)
+        f_sup = getattr(matrix, "fortress_support", 0.0)
+        m_sup = getattr(matrix, "monthly_support_strike", 0.0)
+
+        r1 = getattr(matrix, "tactical_resistance_r1", 0.0) or getattr(matrix, "r1_strike", 0.0)
+        r2 = getattr(matrix, "tactical_resistance_r2", 0.0)
+        f_res = getattr(matrix, "fortress_resistance", 0.0)
+        m_res = getattr(matrix, "monthly_resistance_strike", 0.0)
+
+        anchor_strike = anchor.strike
+        anchor_spot = anchor.s_past
+
+        # Scenario A: Resistance swing inside Support territory
+        if anchor.zone_type == "RESISTANCE":
+            support_levels = [lvl for lvl in [s1, s2, f_sup, m_sup] if lvl > 0]
+            near_sup = any(abs(anchor_strike - lvl) <= step or abs(anchor_spot - lvl) <= step for lvl in support_levels)
+            is_sup_role = False
+            if hasattr(matrix, "strikes") and anchor_strike in matrix.strikes:
+                prof = matrix.strikes[anchor_strike]
+                if prof.role == "BULLISH_DEFENSE_FLOOR" or prof.strike_pcr >= 1.35:
+                    is_sup_role = True
+
+            if near_sup or is_sup_role:
+                anchor.is_fake_swing = True
+                anchor.trap_type = "FAKE_RESISTANCE_IN_SUPPORT"
+                return True, f"Resistance swing at {anchor_spot:.1f} (Strike {anchor_strike:.0f}) inside Support Zone -> FAKE_RESISTANCE_TRAP (Bear Trap)"
+
+        # Scenario B: Support swing inside Resistance territory
+        elif anchor.zone_type == "SUPPORT":
+            resist_levels = [lvl for lvl in [r1, r2, f_res, m_res] if lvl > 0]
+            near_res = any(abs(anchor_strike - lvl) <= step or abs(anchor_spot - lvl) <= step for lvl in resist_levels)
+            is_res_role = False
+            if hasattr(matrix, "strikes") and anchor_strike in matrix.strikes:
+                prof = matrix.strikes[anchor_strike]
+                if prof.role == "RESISTANCE_CEILING" or prof.strike_pcr <= 0.70:
+                    is_res_role = True
+
+            if near_res or is_res_role:
+                anchor.is_fake_swing = True
+                anchor.trap_type = "FAKE_SUPPORT_IN_RESISTANCE"
+                return True, f"Support swing at {anchor_spot:.1f} (Strike {anchor_strike:.0f}) inside Resistance Zone -> FAKE_SUPPORT_TRAP (Bull Trap)"
+
+        anchor.is_fake_swing = False
+        anchor.trap_type = "NONE"
+        return False, "AUTHENTIC_SWING"
+
+    def get_active_swings_near_spot(
+        self,
+        spot_price: float,
+        buffer: float = 8.0,
+        filter_fake_swings: bool = True,
+        matrix: Optional[Any] = None
+    ) -> List[PastAnchor]:
         """
         Retrieves all active Spot Swing Anchors within buffer of current Spot price.
+        Optionally filters out contextual fake swing traps (fake resistance in support / fake support in resistance).
         Returns anchors sorted by proximity to spot_price (closest first).
         """
         matches = []
         for anchor in self.anchors.values():
             if not anchor.active:
                 continue
+            if filter_fake_swings and matrix:
+                is_fake, _ = self.evaluate_fake_swing_trap(anchor, matrix)
+                if is_fake:
+                    continue
+            elif anchor.is_fake_swing:
+                continue
+
             spot_dist = abs(spot_price - anchor.s_past)
             strike_dist = abs(spot_price - anchor.strike)
             if spot_dist <= buffer or strike_dist <= buffer:

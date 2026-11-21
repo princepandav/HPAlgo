@@ -233,6 +233,11 @@ class EngineConfig:
     # Module 14D: Spot Swing Architecture & Price Matching Gate
     enable_candle_anchors: bool = True                # Enable Spot price swing anchors (Swing Highs and Swing Lows)
     enable_spot_swing_matching: bool = True           # Match Spot price swings with time-anchored option prices
+    swing_history_days: int = 3                       # Number of trading days back to scan for major spot swings & option benchmarks
+    enable_fake_swing_filtering: bool = True          # Invalidate counter-swings inside institutional zones (fake resistance in support, fake support in resistance)
+    enable_oi_timeline_ledger: bool = True            # Continuous strike matrix OI flow timeline ledger across strikes
+    enable_multiday_strike_extremes: bool = True       # Track 3-day lowest low & highest high with option prices per round strike
+    oi_timeline_max_events: int = 500                 # Maximum timeline ledger events stored in memory
     spot_swing_touch_buffer_pts: float = 8.0          # Distance to Spot swing level to trigger retest scan
     option_swing_price_tolerance_pts: float = 1.5     # Tolerance for adverse option to reach past swing high
     option_swing_min_reversal_pullback_pts: float = 2.0 # Minimum pullback to confirm seller seated at option price
