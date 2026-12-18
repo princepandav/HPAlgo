@@ -84,19 +84,26 @@ class RetestSweepEngine:
         s_past = center["high"] if is_swing_high else center["low"]
         target_opt_type = "PE" if is_swing_high else "CE"
 
-        # Anchor strike precisely matches the pivot extreme price level
+        # Anchor strike matches the nearest available strike in the active option chain
         pivot_strike = round(s_past / self.config.strike_step) * self.config.strike_step
         pivot_spot_range = max(center["high"] - center["low"], right["high"] - right["low"], 5.0)
         max_opt_swing = max(15.0, pivot_spot_range * 1.0)
 
-        # Extract contemporaneous option data for pivot_strike from chain (both CE and PE)
+        # Extract contemporaneous option data from chain (mapping to nearest available strike)
         ce_data = {}
         pe_data = {}
-        for item in option_chain:
-            if float(item.get("strike", 0.0)) == pivot_strike:
-                ce_data = item.get("ce", {}) or {}
-                pe_data = item.get("pe", {}) or {}
-                break
+        if option_chain:
+            nearest_item = min(option_chain, key=lambda it: abs(float(it.get("strike", 0.0)) - s_past))
+            if nearest_item and abs(float(nearest_item.get("strike", 0.0)) - s_past) <= max(35.0, self.config.strike_step):
+                pivot_strike = float(nearest_item.get("strike", pivot_strike))
+                ce_data = nearest_item.get("ce", {}) or {}
+                pe_data = nearest_item.get("pe", {}) or {}
+        if not ce_data and option_chain:
+            for item in option_chain:
+                if float(item.get("strike", 0.0)) == pivot_strike:
+                    ce_data = item.get("ce", {}) or {}
+                    pe_data = item.get("pe", {}) or {}
+                    break
 
         ce_ltp = float(ce_data.get("ltp", 100.0))
         pe_ltp = float(pe_data.get("ltp", 100.0))
@@ -285,12 +292,21 @@ class RetestSweepEngine:
 
         # Scenario A: Resistance swing inside Support territory
         if anchor.zone_type == "RESISTANCE":
-            support_levels = [lvl for lvl in [s1, s2, f_sup, m_sup] if lvl > 0]
+            # If this strike is already confirmed as a Resistance Ceiling by OI, it is authentic!
+            if hasattr(matrix, "strikes") and anchor_strike in matrix.strikes:
+                prof = matrix.strikes[anchor_strike]
+                if prof.role == "RESISTANCE_CEILING" or prof.strike_pcr <= 0.80:
+                    anchor.is_fake_swing = False
+                    anchor.trap_type = "NONE"
+                    return False, f"Authentic Resistance Ceiling at Strike {anchor_strike:.0f} (PCR={prof.strike_pcr:.2f})"
+
+            # Support levels are active strictly BELOW Spot or where Put writers dominate
+            support_levels = [lvl for lvl in [s1, s2, f_sup, m_sup] if 0 < lvl <= (anchor_spot + step)]
             near_sup = any(abs(anchor_strike - lvl) <= step or abs(anchor_spot - lvl) <= step for lvl in support_levels)
             is_sup_role = False
             if hasattr(matrix, "strikes") and anchor_strike in matrix.strikes:
                 prof = matrix.strikes[anchor_strike]
-                if prof.role == "BULLISH_DEFENSE_FLOOR" or prof.strike_pcr >= 1.35:
+                if prof.role == "BULLISH_DEFENSE_FLOOR" or prof.strike_pcr >= 1.25:
                     is_sup_role = True
 
             if near_sup or is_sup_role:
@@ -300,12 +316,21 @@ class RetestSweepEngine:
 
         # Scenario B: Support swing inside Resistance territory
         elif anchor.zone_type == "SUPPORT":
-            resist_levels = [lvl for lvl in [r1, r2, f_res, m_res] if lvl > 0]
+            # If this strike is already confirmed as a Bullish Defense Floor by OI, it is authentic!
+            if hasattr(matrix, "strikes") and anchor_strike in matrix.strikes:
+                prof = matrix.strikes[anchor_strike]
+                if prof.role == "BULLISH_DEFENSE_FLOOR" or prof.strike_pcr >= 1.20:
+                    anchor.is_fake_swing = False
+                    anchor.trap_type = "NONE"
+                    return False, f"Authentic Bullish Defense Floor at Strike {anchor_strike:.0f} (PCR={prof.strike_pcr:.2f})"
+
+            # Resistance levels are active strictly ABOVE Spot or where Call writers dominate
+            resist_levels = [lvl for lvl in [r1, r2, f_res, m_res] if lvl >= (anchor_spot - step) > 0]
             near_res = any(abs(anchor_strike - lvl) <= step or abs(anchor_spot - lvl) <= step for lvl in resist_levels)
             is_res_role = False
             if hasattr(matrix, "strikes") and anchor_strike in matrix.strikes:
                 prof = matrix.strikes[anchor_strike]
-                if prof.role == "RESISTANCE_CEILING" or prof.strike_pcr <= 0.70:
+                if prof.role == "RESISTANCE_CEILING" or prof.strike_pcr <= 0.75:
                     is_res_role = True
 
             if near_res or is_res_role:

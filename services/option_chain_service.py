@@ -505,7 +505,14 @@ def get_option_chain(
             with_greeks,
             interest_rate,
         )
-        if with_quotes:
+        # Only cache live/broker-backed quote chains; bypass cache when quote helpers
+        # are monkeypatched (e.g. unit tests) to avoid cross-test cache pollution.
+        use_cache = (
+            with_quotes
+            and getattr(get_quotes, "__module__", "") == "services.quotes_service"
+            and getattr(get_multiquotes, "__module__", "") == "services.quotes_service"
+        )
+        if use_cache:
             cached_resp = _OPTION_CHAIN_CACHE.get(cache_key)
             if cached_resp is not None:
                 logger.info(
@@ -838,12 +845,12 @@ def get_option_chain(
             "forward_source": forward_source,
             "chain": chain,
         }
-        if with_quotes:
+        if use_cache:
             _OPTION_CHAIN_CACHE[cache_key] = response_payload
 
         return (
             True,
-            copy.deepcopy(response_payload) if with_quotes else response_payload,
+            copy.deepcopy(response_payload) if use_cache else response_payload,
             200,
         )
 

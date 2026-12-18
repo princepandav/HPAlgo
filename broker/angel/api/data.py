@@ -36,10 +36,10 @@ logger = get_logger(__name__)
 _rate_limit_lock = threading.Lock()
 _last_call_ts = {"quote": 0.0, "history": 0.0}
 QUOTE_MIN_INTERVAL = float(os.getenv("ANGEL_QUOTE_MIN_INTERVAL", "0.15"))      # ~6.6 req/s (limit 10)
-# History is paced at ~2 req/s. Angel's table says 3 req/s, but it enforces a
-# strict rolling 1-second window, so steady 0.4s spacing puts 3 requests inside
-# some windows and gets sporadically rejected. 0.5s keeps it at <=2 per window.
-HISTORY_MIN_INTERVAL = float(os.getenv("ANGEL_HISTORY_MIN_INTERVAL", "0.5"))   # ~2 req/s (limit 3)
+# History is paced at ~1.3 req/s by default because each F&O get_history call
+# performs getCandleData + getOIData sequentially and Angel enforces a strict
+# rolling window on historical endpoints.
+HISTORY_MIN_INTERVAL = float(os.getenv("ANGEL_HISTORY_MIN_INTERVAL", "0.75"))   # ~1.3 req/s (safe under rolling cap)
 
 
 def _angel_history_window(start_date: str, end_date: str) -> tuple[pd.Timestamp, pd.Timestamp]:
@@ -180,7 +180,7 @@ def get_api_response(endpoint, auth, method="GET", payload="", max_retries=2):
             )
             if is_rate_limit:
                 if attempt < max_retries:
-                    backoff = 0.5 * (2**attempt)
+                    backoff = 1.0 * (2**attempt)
                     # Throttle the whole shared stream — not just this call — so
                     # the retry doesn't immediately burst back over the limit
                     # and cascade into more 403s.
@@ -578,7 +578,8 @@ class BrokerData:
                     except Exception as chunk_error:
                         msg = str(chunk_error).lower()
                         if "rate limit" in msg and chunk_attempt < 3:
-                            backoff = 1.0 * (2**chunk_attempt)
+                            backoff = 2.0 * (2**chunk_attempt)
+                            _penalize_rate_limit("history", min(4.0, backoff))
                             logger.warning(
                                 f"Rate limit on candle chunk {current_start} to {current_end}; "
                                 f"retrying chunk ({chunk_attempt + 1}/4) in {backoff:.1f}s"

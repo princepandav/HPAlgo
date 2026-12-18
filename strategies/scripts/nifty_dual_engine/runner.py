@@ -2171,7 +2171,7 @@ class NiftyDualEngineRunner:
 def main():
     parser = argparse.ArgumentParser(description="HP Algo - NIFTY Quantitative Dual-Engine Strategy Runner")
     parser.add_argument("--mode", choices=["live", "sandbox", "test"], default="test", help="Execution mode")
-    parser.add_argument("--capital", type=float, default=100000.0, help="Initial portfolio capital")
+    parser.add_argument("--capital", type=float, default=10000000.0, help="Initial portfolio capital")
     args = parser.parse_args()
 
     cfg = EngineConfig(initial_capital=args.capital)

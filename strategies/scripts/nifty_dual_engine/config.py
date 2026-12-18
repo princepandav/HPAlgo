@@ -24,7 +24,7 @@ class EngineConfig:
     strike_step: float = 50.0
     active_window_strikes: int = 10     # ATM +/- 10 strikes (21 strikes total)
     lot_size: int = 65                  # Standard NIFTY contract multiplier
-    initial_capital: float = 100000.0   # Base account capital (scales lot sizing)
+    initial_capital: float = 10000000.0 # Base account capital (Rs. 1 Crore, scales lot sizing)
 
     # --------------------------------------------------------------------------
     # Module 2: Structural OI Weight Scoring
@@ -98,7 +98,7 @@ class EngineConfig:
     risk_per_trade_pct: float = 0.02            # Backward compatibility alias
     high_prob_alloc_cap: float = 0.70           # 70% capital allocation cap (Tier-1)
     normal_prob_alloc_cap: float = 0.50         # 50% capital allocation cap (Tier-2)
-    max_contracts_per_trade: int = 6            # Base cap for 1L (scales with capital)
+    max_contracts_per_trade: int = 600          # Base cap for 1 Cr (6 lots per 1L, scales with capital)
 
     # Stop-Loss Constraints & Dynamic Percentage Bounds (No Static Points)
     enable_dynamic_pct_sl: bool = True          # When True, SL bounds scale as percentage of premium
@@ -158,8 +158,8 @@ class EngineConfig:
     # --------------------------------------------------------------------------
     # Module 11: Regime Windows, Expiry Protections & Strike Selection
     # --------------------------------------------------------------------------
-    trading_start_time: dt_time = field(default_factory=lambda: dt_time(9, 30))
-    trading_end_time: dt_time = field(default_factory=lambda: dt_time(14, 45))
+    trading_start_time: dt_time = field(default_factory=lambda: dt_time(9, 31)) # Strictly after 09:30
+    trading_end_time: dt_time = field(default_factory=lambda: dt_time(14, 0))   # Strictly no new entries after 14:00 (running trades managed to 15:15)
     midday_lull_start: dt_time = field(default_factory=lambda: dt_time(11, 15))
     midday_lull_end: dt_time = field(default_factory=lambda: dt_time(12, 15))
     eod_squareoff_time: dt_time = field(default_factory=lambda: dt_time(15, 15))
@@ -242,6 +242,17 @@ class EngineConfig:
     option_swing_price_tolerance_pts: float = 1.5     # Tolerance for adverse option to reach past swing high
     option_swing_min_reversal_pullback_pts: float = 2.0 # Minimum pullback to confirm seller seated at option price
     option_swing_min_wick_ratio: float = 0.35         # Minimum rejection ratio on adverse option
+    # Strong Support and Resistance Fortress Parameters
+    strong_support_pcr_min: float = 1.10              # Sanity floor for 100-Rounded Strike Total PCR (COI PCR is primary at 1.45)
+    strong_resistance_pcr_max: float = 0.90           # Sanity ceiling for 100-Rounded Strike Total PCR (COI PCR is primary at 0.60)
+    strike_50_support_pcr_min: float = 1.35           # High Total OI PCR floor for 50-Rounded Strikes (must be fortified to qualify)
+    strike_50_resistance_pcr_max: float = 0.65        # Low Total OI PCR ceiling for 50-Rounded Strikes (must be fortified to qualify)
+    min_swing_depth_pts: float = 8.0                  # Minimum structural depth (pts) for 5-bar pivot swings
+    swing_pivot_bars_n: int = 2                       # N=2 (5-bar pivot confirmation) to filter 1-candle micro noise
+    enable_coi_filter: bool = True                    # Enable real-time Intraday Change in OI (COI) PCR gate
+    coi_support_pcr_min: float = 1.45                 # Minimum Change in OI PCR (dPE/dCE) for Intraday Support defense (1.45)
+    coi_resistance_pcr_max: float = 0.60              # Maximum Change in OI PCR (dPE/dCE) for Intraday Resistance defense (0.60)
+    strike_rounding: int = 50                         # 50-point rounded strikes (s % 50 == 0) for active intraday strikes
     enable_round_strike_zones: bool = True            # Align institutional fortress zones to round strike numbers (multiples of strike_step)
     enable_thesis_prefilter_candidate_zones: bool = False # Disabled: Thesis directional lock removed
     zone_evaluation_cooldown_sec: float = 30.0        # Cooldown after evaluating a candidate zone to prevent 250ms tick log spam
