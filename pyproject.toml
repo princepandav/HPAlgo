@@ -1,8 +1,8 @@
 [project]
 requires-python = ">=3.12"
 name = "hp_algo"
-version = "2.0.4.2"
-description = "HP Algo - Proprietary Trading Platform by Prince Pandav (v2.0.4.2)"
+version = "2.0.4.3"
+description = "HP Algo - Proprietary Trading Platform by Prince Pandav (v2.0.4.3)"
 authors = [
   { name = "Prince Pandav" }
 ]
