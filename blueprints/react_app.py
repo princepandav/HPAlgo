@@ -414,6 +414,12 @@ def react_oiprofile():
     return serve_react_app()
 
 
+# OI Time Machine - Live Spot chart with hybrid RAM+DuckDB expiry OI
+@react_bp.route("/oitimemachine", strict_slashes=False)
+def react_oitimemachine():
+    return serve_react_app()
+
+
 # Arbitrage - Futures calendar-spread scanner
 @react_bp.route("/arbitrage")
 def react_arbitrage():

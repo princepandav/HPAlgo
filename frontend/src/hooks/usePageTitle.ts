@@ -41,6 +41,7 @@ const PAGE_TITLES: Record<string, string> = {
   '/strikeprofile': 'Strike Profile',
   '/ivsmile': 'IV Smile',
   '/oiprofile': 'OI Profile',
+  '/oitimemachine': 'OI Time Machine',
   '/websocket/test': 'WebSocket Test',
   '/websocket/order': 'Order Stream',
   '/python': 'Python Strategies',

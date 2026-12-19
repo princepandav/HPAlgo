@@ -140,6 +140,13 @@ export const tools: Tool[] = [
     color: 'bg-orange-500',
   },
   {
+    title: 'OI Time Machine',
+    description:
+      'Fullscreen 1m/3m Spot live chart with Left candle-wise ATM±1 ΔOI, Right Current-Expiry OI bars, and live/DB validation',
+    href: '/oitimemachine',
+    color: 'bg-emerald-600',
+  },
+  {
     title: 'Arbitrage',
     description:
       'Realtime futures calendar-spread scanner across NFO & MCX, ranked by executable bid/ask spread % with one-click two-leg orders',

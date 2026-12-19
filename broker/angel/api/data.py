@@ -39,19 +39,31 @@ QUOTE_MIN_INTERVAL = float(os.getenv("ANGEL_QUOTE_MIN_INTERVAL", "0.15"))      #
 # History is paced at ~1.3 req/s by default because each F&O get_history call
 # performs getCandleData + getOIData sequentially and Angel enforces a strict
 # rolling window on historical endpoints.
-HISTORY_MIN_INTERVAL = float(os.getenv("ANGEL_HISTORY_MIN_INTERVAL", "0.75"))   # ~1.3 req/s (safe under rolling cap)
+HISTORY_MIN_INTERVAL = float(os.getenv("ANGEL_HISTORY_MIN_INTERVAL", "0.75"))  # ~1.3 req/s (safe under rolling cap)
 
 
 def _angel_history_window(start_date: str, end_date: str) -> tuple[pd.Timestamp, pd.Timestamp]:
-    """Build Angel's date-only request window using IST, independent of host TZ."""
-    from_date = pd.Timestamp(start_date).normalize()
-    requested_end = pd.Timestamp(end_date).normalize()
-    now_ist = pd.Timestamp.now(tz="Asia/Kolkata")
+    """Build Angel's request window using IST, supporting YYYY-MM-DD or YYYY-MM-DD HH:MM."""
+    has_start_time = isinstance(start_date, str) and ":" in start_date
+    has_end_time = isinstance(end_date, str) and ":" in end_date
 
-    if requested_end.date() == now_ist.date():
-        to_date = now_ist.tz_localize(None).floor("min")
+    from_date = (
+        pd.Timestamp(start_date).floor("min")
+        if has_start_time
+        else pd.Timestamp(start_date).normalize()
+    )
+    now_ist = pd.Timestamp.now(tz="Asia/Kolkata")
+    now_naive = now_ist.tz_localize(None).floor("min")
+
+    if has_end_time:
+        parsed_end = pd.Timestamp(end_date).floor("min")
+        to_date = min(parsed_end, now_naive) if parsed_end.date() == now_ist.date() else parsed_end
     else:
-        to_date = requested_end + pd.Timedelta(hours=23, minutes=59)
+        requested_end = pd.Timestamp(end_date).normalize()
+        if requested_end.date() == now_ist.date():
+            to_date = now_naive
+        else:
+            to_date = requested_end + pd.Timedelta(hours=23, minutes=59)
 
     return from_date, to_date
 
