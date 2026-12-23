@@ -1,8 +1,8 @@
 [project]
 requires-python = ">=3.12"
 name = "hp_algo"
-version = "2.0.4.3"
-description = "HP Algo - Proprietary Trading Platform by Prince Pandav (v2.0.4.3)"
+version = "2.0.4.4"
+description = "HP Algo - Proprietary Trading Platform by Prince Pandav (v2.0.4.4)"
 authors = [
   { name = "Prince Pandav" }
 ]
@@ -99,7 +99,7 @@ dependencies = [
   # the halves are one release while they were not.
   "openscript==0.9.0",
   "ordered-set==4.1.0",
-  "orjson==3.12.0",
+  "orjson==3.11.9",
   "packaging==24.1",
   "pandas==2.3.3",
   "pyarrow==23.0.1",
