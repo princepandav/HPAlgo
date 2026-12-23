@@ -106,6 +106,7 @@ export default function OITimeMachine() {
     defaultUnderlyings[defaultFnoExchange || 'NFO'] || ['NIFTY', 'BANKNIFTY', 'FINNIFTY']
   )
   const [underlyingOpen, setUnderlyingOpen] = useState(false)
+  const [menuOpen, setMenuOpen] = useState(false)
   const [isLoading, setIsLoading] = useState(false)
   const [selectedStrike, setSelectedStrike] = useState<number | null>(null)
   const [strikeDetails, setStrikeDetails] = useState<StrikeDetailsResponse | null>(null)
@@ -863,7 +864,7 @@ export default function OITimeMachine() {
 
   return (
     <div className="flex flex-col h-screen w-screen overflow-hidden bg-background">
-      <Navbar fluid />
+      <Navbar menuOpen={menuOpen} onMenuOpenChange={setMenuOpen} />
       {/* Slim Fullscreen Chart Control Header (Always Pinned Below Navbar) */}
       <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 border-b bg-card shrink-0 z-30">
         <div className="flex flex-wrap items-center gap-2">
