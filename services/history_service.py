@@ -1,4 +1,5 @@
 import importlib
+import inspect
 import time
 from typing import Any
 
@@ -25,7 +26,7 @@ logger = get_logger(__name__)
 #
 # The lock is a real one because the agent's tools reach this from a real OS
 # thread. It guards two float operations; the sleep happens after it is released.
-_MIN_HISTORY_INTERVAL = 0.35  # 350ms between calls (~3 req/sec, evenly spaced)
+_MIN_HISTORY_INTERVAL = 1.1  # 350ms between calls (~3 req/sec, evenly spaced)
 _next_history_slot: float = 0.0
 _history_slot_lock = real_threading.Lock()
 
@@ -108,6 +109,7 @@ def get_history_with_auth(
     interval: str,
     start_date: str,
     end_date: str,
+    include_oi: bool = True,
 ) -> tuple[bool, dict[str, Any], int]:
     """
     Get historical data for a symbol using provided auth tokens.
@@ -150,8 +152,13 @@ def get_history_with_auth(
             # Fallback to just auth token if we can't inspect
             data_handler = broker_module.BrokerData(auth_token)
 
-        # Call the broker's get_history method
-        df = data_handler.get_history(symbol, exchange, interval, start_date, end_date)
+        # Call the broker's get_history method (pass include_oi=False only when supported).
+        if not include_oi and "include_oi" in inspect.signature(data_handler.get_history).parameters:
+            df = data_handler.get_history(
+                symbol, exchange, interval, start_date, end_date, include_oi=False
+            )
+        else:
+            df = data_handler.get_history(symbol, exchange, interval, start_date, end_date)
 
         if not isinstance(df, pd.DataFrame):
             raise ValueError("Invalid data format returned from broker")
@@ -255,6 +262,7 @@ def get_history(
     broker: str | None = None,
     source: str = "api",
     background: bool = False,
+    include_oi: bool = True,
 ) -> tuple[bool, dict[str, Any], int]:
     """
     Get historical data for a symbol.
@@ -315,14 +323,32 @@ def get_history(
         )
         if AUTH_TOKEN is None:
             return False, {"status": "error", "message": "Invalid openalgo apikey"}, 403
+        kwargs = {} if include_oi else {"include_oi": False}
         return get_history_with_auth(
-            AUTH_TOKEN, FEED_TOKEN, broker_name, symbol, exchange, interval, start_date, end_date
+            AUTH_TOKEN,
+            FEED_TOKEN,
+            broker_name,
+            symbol,
+            exchange,
+            interval,
+            start_date,
+            end_date,
+            **kwargs,
         )
 
     # Case 2: Direct internal call with auth_token and broker
     elif auth_token and broker:
+        kwargs = {} if include_oi else {"include_oi": False}
         return get_history_with_auth(
-            auth_token, feed_token, broker, symbol, exchange, interval, start_date, end_date
+            auth_token,
+            feed_token,
+            broker,
+            symbol,
+            exchange,
+            interval,
+            start_date,
+            end_date,
+            **kwargs,
         )
 
     # Case 3: Invalid parameters

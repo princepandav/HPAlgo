@@ -60,6 +60,12 @@ export const tools: Tool[] = [
     href: '/ivchart',
   },
   {
+    title: 'Live Broker Greeks',
+    description:
+      'Recorded broker-native live option chain Greeks (Current + Next expiry) stored in SQLite every 60s',
+    href: '/live-greeks',
+  },
+  {
     title: 'OI Tracker',
     description: 'Open Interest analysis with CE/PE OI bars, PCR overlay, and ATM strike marker',
     href: '/oitracker',

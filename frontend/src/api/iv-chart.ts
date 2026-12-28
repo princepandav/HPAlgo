@@ -8,6 +8,9 @@ import { webClient } from './client'
  */
 export type IVChartForwardSource = 'atm_pair' | 'carried_ratio' | 'underlying'
 
+/** Mode controlling how the Black-76 forward is derived for IV and Greeks. */
+export type IVChartForwardMode = 'parity' | 'underlying'
+
 export interface IVDataPoint {
   time: number
   iv: number | null
@@ -33,6 +36,9 @@ export interface IVChartData {
   underlying: string
   underlying_ltp: number
   atm_strike: number
+  selected_strike?: number
+  forward_mode?: IVChartForwardMode
+  strikes?: number[]
   ce_symbol: string
   pe_symbol: string
   interval: string
@@ -49,6 +55,8 @@ export interface DefaultSymbolsData {
   ce_symbol: string
   pe_symbol: string
   atm_strike: number
+  selected_strike?: number
+  strikes?: number[]
   exchange: string
   underlying_ltp: number
 }
@@ -88,6 +96,8 @@ export const ivChartApi = {
     expiry_date: string
     interval: string
     days?: number
+    strike?: number | null
+    forward_mode?: IVChartForwardMode
   }): Promise<IVChartResponse> => {
     const response = await webClient.post<IVChartResponse>('/ivchart/api/iv-data', params)
     return response.data
@@ -97,6 +107,7 @@ export const ivChartApi = {
     underlying: string
     exchange: string
     expiry_date: string
+    strike?: number | null
   }): Promise<DefaultSymbolsResponse> => {
     const response = await webClient.post<DefaultSymbolsResponse>(
       '/ivchart/api/default-symbols',

@@ -67,8 +67,8 @@ COMMODITY_SYMBOLS = {
 # Default interest rates by exchange (annualized %)
 # Set to 0 - users should explicitly define interest rate if needed
 DEFAULT_INTEREST_RATES = {
-    "NFO": 0,  # NSE F&O
-    "BFO": 0,  # BSE F&O
+    "NFO": 6.5,  # NSE F&O
+    "BFO": 6.5,  # BSE F&O
     "CDS": 0,  # Currency derivatives
     "MCX": 0,  # Commodities
 }

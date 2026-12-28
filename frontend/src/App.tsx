@@ -76,6 +76,7 @@ const HistorifyCharts = lazy(() => import('@/pages/HistorifyCharts'))
 const Tools = lazy(() => import('@/pages/Tools'))
 const OptionChain = lazy(() => import('@/pages/OptionChain'))
 const IVChart = lazy(() => import('@/pages/IVChart'))
+const LiveGreeks = lazy(() => import('@/pages/LiveGreeks'))
 const Scalping = lazy(() => import('@/pages/Scalping'))
 const OITracker = lazy(() => import('@/pages/OITracker'))
 const OIRange = lazy(() => import('@/pages/OIRange'))
@@ -246,6 +247,7 @@ function App() {
                 <Route path="/scalping" element={<Scalping />} />
                 <Route path="/optionchain" element={<OptionChain />} />
                 <Route path="/ivchart" element={<IVChart />} />
+                <Route path="/live-greeks" element={<LiveGreeks />} />
                 <Route path="/oitracker" element={<OITracker />} />
                 <Route path="/oirange" element={<OIRange />} />
                 <Route path="/gammadensity" element={<GammaDensity />} />

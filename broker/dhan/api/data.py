@@ -64,9 +64,12 @@ def _drop_bars_after_close(df: pd.DataFrame, symbol: str, exchange: str) -> pd.D
 # Each class is throttled independently so fast history fetches don't get
 # capped to the slower quote limit (and vice versa).
 _rate_limit_lock = threading.Lock()
-_last_api_call_time = {"data": 0.0, "quote": 0.0}
+_last_api_call_time = {"data": 0.0, "quote": 0.0, "greeks": 0.0}
 DHAN_DATA_INTERVAL = 0.2  # seconds between /v2/charts/* requests (5 req/s)
 DHAN_QUOTE_INTERVAL = 1.1  # seconds between /v2/marketfeed/* requests (1 req/s)
+DHAN_GREEKS_INTERVAL = float(
+    os.getenv("DHAN_GREEKS_MIN_INTERVAL", "3.5")
+)  # /v2/optionchain allows 1 req / 3s
 
 # MCX index derivatives. Dhan classifies these as FUTIDX / OPTIDX, not the
 # FUTCOM / OPTFUT used by the commodity contracts, so the history API needs the
@@ -87,7 +90,12 @@ def _apply_rate_limit(category="data"):
         BrokerBusyError: Under gthread, when the slot is too far away.
     """
     global _last_api_call_time
-    interval = DHAN_DATA_INTERVAL if category == "data" else DHAN_QUOTE_INTERVAL
+    if category == "data":
+        interval = DHAN_DATA_INTERVAL
+    elif category == "greeks":
+        interval = DHAN_GREEKS_INTERVAL
+    else:
+        interval = DHAN_QUOTE_INTERVAL
     sleep_time = 0
 
     with _rate_limit_lock:
@@ -115,7 +123,12 @@ def get_api_response(endpoint, auth, method="POST", payload="", retry_count=0):
 
     # Apply rate limiting before making the request. Quote endpoints
     # (/v2/marketfeed/*) are capped at 1 req/s by Dhan; charts/history at 5 req/s.
-    category = "quote" if endpoint.startswith("/v2/marketfeed") else "data"
+    if endpoint.startswith("/v2/marketfeed"):
+        category = "quote"
+    elif endpoint.startswith("/v2/optionchain"):
+        category = "greeks"
+    else:
+        category = "data"
     _apply_rate_limit(category)
 
     AUTH_TOKEN = auth
@@ -195,6 +208,19 @@ def get_api_response(endpoint, auth, method="POST", payload="", retry_count=0):
         raise Exception(error_msg)
 
     return response
+
+
+def _to_dhan_expiry_date(expiry_date: str) -> str:
+    """Convert DDMMMYY / DD-MMM-YY / DDMMMYYYY / YYYY-MM-DD into Dhan YYYY-MM-DD."""
+    cleaned = (expiry_date or "").strip().upper()
+    for fmt in ("%Y-%m-%d", "%d%b%Y", "%d%b%y"):
+        try:
+            return datetime.strptime(cleaned.replace("-", "") if fmt != "%Y-%m-%d" else cleaned, fmt).strftime("%Y-%m-%d")
+        except ValueError:
+            continue
+    raise ValueError(
+        f"Invalid expiry_date '{expiry_date}'. Expected DDMMMYY, DDMMMYYYY, or YYYY-MM-DD."
+    )
 
 
 class BrokerData:
@@ -1123,6 +1149,158 @@ class BrokerData:
             results.append(result_item)
 
         return results
+
+    def get_live_option_greeks(
+        self, underlying: str, exchange: str, expiry_date: str
+    ) -> dict:
+        """Fetch live option chain Greeks from Dhan `/v2/optionchain`.
+
+        Supports both NSE (`NFO` -> `IDX_I` / `NSE_EQ`) and BSE (`BFO` ->
+        `IDX_I` / `BSE_EQ`, including `SENSEX`). Rate-limited via the isolated
+        `"greeks"` bucket (`3.5s` default, under Dhan's 1 req / 3s cap).
+
+        Returns:
+            Dict with keys: `status` (`ok` | `unsupported` | `rate_limited` |
+            `auth_error` | `error`), `rows`, `code`, `message`.
+        """
+        u = (underlying or "").strip().upper()
+        ex = (exchange or "").strip().upper()
+        dhan_expiry = _to_dhan_expiry_date(expiry_date)
+
+        # Resolve underlying security ID + segment matching Dhan's /v2/optionchain contract.
+        if ex == "NFO":
+            candidates = (("NSE_INDEX", "IDX_I"), ("NSE", "NSE_EQ"))
+        elif ex == "BFO":
+            candidates = (("BSE_INDEX", "IDX_I"), ("BSE", "BSE_EQ"))
+        elif ex in ("NSE_INDEX", "BSE_INDEX"):
+            candidates = ((ex, "IDX_I"),)
+        elif ex == "NSE":
+            candidates = (("NSE", "NSE_EQ"),)
+        elif ex == "BSE":
+            candidates = (("BSE", "BSE_EQ"),)
+        else:
+            return {
+                "status": "unsupported",
+                "rows": [],
+                "code": "UNSUPPORTED_EXCHANGE",
+                "message": f"Dhan optionchain does not support exchange '{ex}'",
+            }
+
+        security_id = None
+        underlying_seg = None
+        for oa_ex, dhan_seg in candidates:
+            tok = get_token(u, oa_ex)
+            if tok:
+                security_id = tok
+                underlying_seg = dhan_seg
+                break
+
+        if not security_id or not underlying_seg:
+            return {
+                "status": "unsupported",
+                "rows": [],
+                "code": "MISSING_UNDERLYING_TOKEN",
+                "message": f"Could not resolve Dhan security ID for {u} ({ex})",
+            }
+
+        payload = {
+            "UnderlyingScrip": int(security_id),
+            "UnderlyingSeg": underlying_seg,
+            "Expiry": dhan_expiry,
+        }
+        try:
+            response = get_api_response(
+                "/v2/optionchain",
+                self.auth_token,
+                "POST",
+                json.dumps(payload),
+            )
+        except BrokerBusyError:
+            raise
+        except Exception as exc:
+            msg = str(exc)
+            lowered = msg.lower()
+            if "rate limit" in lowered or "805" in lowered:
+                return {
+                    "status": "rate_limited",
+                    "rows": [],
+                    "code": "805",
+                    "message": msg,
+                }
+            if (
+                "authentication failed" in lowered
+                or "access token" in lowered
+                or "client id" in lowered
+                or "401" in lowered
+            ):
+                return {
+                    "status": "auth_error",
+                    "rows": [],
+                    "code": "AUTH_ERROR",
+                    "message": msg,
+                }
+            return {
+                "status": "error",
+                "rows": [],
+                "code": "EXCEPTION",
+                "message": msg,
+            }
+
+        if not isinstance(response, dict):
+            return {
+                "status": "error",
+                "rows": [],
+                "code": "INVALID_RESPONSE",
+                "message": "Unexpected response format from Dhan optionchain API",
+            }
+
+        oc = (response.get("data") or {}).get("oc")
+        if not isinstance(oc, dict) or not oc:
+            return {
+                "status": "unsupported",
+                "rows": [],
+                "code": "EMPTY_DATA",
+                "message": f"No Greek data returned by Dhan for {u} {dhan_expiry}",
+            }
+
+        rows: list[dict] = []
+        for strike_key, legs in oc.items():
+            if not isinstance(legs, dict):
+                continue
+            for opt_key, opt_type in (("ce", "CE"), ("pe", "PE")):
+                leg = legs.get(opt_key)
+                if not isinstance(leg, dict):
+                    continue
+                greeks = leg.get("greeks") if isinstance(leg.get("greeks"), dict) else {}
+                rows.append(
+                    {
+                        "name": u,
+                        "expiry": dhan_expiry,
+                        "strike": strike_key,
+                        "option_type": opt_type,
+                        "iv": leg.get("implied_volatility"),
+                        "delta": greeks.get("delta"),
+                        "gamma": greeks.get("gamma"),
+                        "theta": greeks.get("theta"),
+                        "vega": greeks.get("vega"),
+                        "trade_volume": leg.get("volume"),
+                    }
+                )
+
+        if not rows:
+            return {
+                "status": "unsupported",
+                "rows": [],
+                "code": "EMPTY_DATA",
+                "message": f"No option legs returned by Dhan for {u} {dhan_expiry}",
+            }
+
+        return {
+            "status": "ok",
+            "rows": rows,
+            "code": "",
+            "message": "SUCCESS",
+        }
 
     def get_depth(self, symbol: str, exchange: str) -> dict:
         """

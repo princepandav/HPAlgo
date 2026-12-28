@@ -86,6 +86,7 @@ from blueprints.ivchart import ivchart_bp  # Import the IV chart blueprint
 from blueprints.ivsmile import ivsmile_bp  # Import the IV Smile blueprint
 from blueprints.latency import latency_bp  # Import the latency blueprint
 from blueprints.leverage import leverage_bp  # Import the leverage blueprint
+from blueprints.live_greeks import live_greeks_bp  # Import Live Broker Greeks blueprint
 from blueprints.log import log_bp
 from blueprints.logging import logging_bp  # Import the logging blueprint
 from blueprints.master_contract_status import (
@@ -377,6 +378,7 @@ def create_app():
     app.register_blueprint(gex_bp)  # Register GEX blueprint
     app.register_blueprint(strike_profile_bp)  # Register Strike Profile blueprint
     app.register_blueprint(ivsmile_bp)  # Register IV Smile blueprint
+    app.register_blueprint(live_greeks_bp)  # Register Live Broker Greeks blueprint
     app.register_blueprint(oiprofile_bp)  # Register OI Profile blueprint
     app.register_blueprint(oi_time_machine_bp)  # Register OI Time Machine blueprint
     app.register_blueprint(arbitrage_bp)  # Register Arbitrage blueprint
@@ -546,6 +548,12 @@ def create_app():
         from services.order_update_service import start_order_update_adapters_on_boot
 
         start_order_update_adapters_on_boot(db_ready=app.db_ready)
+
+        # Record broker-native live Option Greeks (NIFTY + SENSEX, Current + Next
+        # expiry) into dedicated db/live_greeks.db every 60s across server lifetime.
+        from services.live_greeks.collector import start_live_greeks_collector
+
+        start_live_greeks_collector(db_ready=app.db_ready)
 
         # NOTE: Python strategy scheduler is initialized in setup_environment()
         # AFTER database tables are created, to avoid "no such table" errors on fresh install

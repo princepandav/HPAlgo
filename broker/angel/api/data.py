@@ -34,12 +34,15 @@ logger = get_logger(__name__)
 # without a code change.
 # ---------------------------------------------------------------------------
 _rate_limit_lock = threading.Lock()
-_last_call_ts = {"quote": 0.0, "history": 0.0}
+_last_call_ts = {"quote": 0.0, "history": 0.0, "greeks": 0.0}
 QUOTE_MIN_INTERVAL = float(os.getenv("ANGEL_QUOTE_MIN_INTERVAL", "0.15"))      # ~6.6 req/s (limit 10)
 # History is paced at ~1.3 req/s by default because each F&O get_history call
 # performs getCandleData + getOIData sequentially and Angel enforces a strict
 # rolling window on historical endpoints.
-HISTORY_MIN_INTERVAL = float(os.getenv("ANGEL_HISTORY_MIN_INTERVAL", "0.75"))  # ~1.3 req/s (safe under rolling cap)
+HISTORY_MIN_INTERVAL = float(os.getenv("ANGEL_HISTORY_MIN_INTERVAL", "2.0"))  # ~1.3 req/s (safe under rolling cap)
+# Option Greeks uses its own conservative bucket so periodic chain snapshots
+# never compete with quote or order traffic.
+GREEKS_MIN_INTERVAL = float(os.getenv("ANGEL_GREEKS_MIN_INTERVAL", "2.0"))
 
 
 def _angel_history_window(start_date: str, end_date: str) -> tuple[pd.Timestamp, pd.Timestamp]:
@@ -101,7 +104,12 @@ def _apply_rate_limit(category: str) -> None:
     Raises:
         BrokerBusyError: Under gthread, when the slot is too far away.
     """
-    interval = HISTORY_MIN_INTERVAL if category == "history" else QUOTE_MIN_INTERVAL
+    if category == "history":
+        interval = HISTORY_MIN_INTERVAL
+    elif category == "greeks":
+        interval = GREEKS_MIN_INTERVAL
+    else:
+        interval = QUOTE_MIN_INTERVAL
     sleep_for = 0.0
     with _rate_limit_lock:
         now = time.time()
@@ -130,6 +138,15 @@ def _penalize_rate_limit(category: str, penalty: float) -> None:
     with _rate_limit_lock:
         base = max(_last_call_ts[category], time.time())
         _last_call_ts[category] = base + penalty
+
+
+def _is_rate_limit_text(text: str) -> bool:
+    """Return True when an Angel error body or message signals throttling."""
+    lowered = (text or "").lower()
+    return any(
+        token in lowered
+        for token in ("exceeding", "access rate", "rate limit", "too many")
+    )
 
 
 def get_api_response(endpoint, auth, method="GET", payload="", max_retries=2):
@@ -161,7 +178,12 @@ def get_api_response(endpoint, auth, method="GET", payload="", max_retries=2):
         payload = json.dumps(payload)
 
     url = f"https://apiconnect.angelone.in{endpoint}"
-    category = "history" if "historical" in endpoint else "quote"
+    if "historical" in endpoint:
+        category = "history"
+    elif "optionGreek" in endpoint:
+        category = "greeks"
+    else:
+        category = "quote"
 
     for attempt in range(max_retries + 1):
         # Pace every attempt (including retries) through the shared limiter.
@@ -184,12 +206,7 @@ def get_api_response(endpoint, auth, method="GET", payload="", max_retries=2):
         if response.status_code in (403, 429):
             body_text = response.text
             lowered = body_text.lower()
-            is_rate_limit = (
-                response.status_code == 429
-                or "exceeding" in lowered
-                or "access rate" in lowered
-                or "rate limit" in lowered
-            )
+            is_rate_limit = response.status_code == 429 or _is_rate_limit_text(body_text)
             if is_rate_limit:
                 if attempt < max_retries:
                     backoff = 1.0 * (2**attempt)
@@ -216,6 +233,19 @@ def get_api_response(endpoint, auth, method="GET", payload="", max_retries=2):
 
     # Exhausted retries without returning (all attempts were rate-limited).
     raise Exception("Angel API rate limit exceeded. Please retry shortly.")
+
+
+def _to_angel_expiry_date(expiry_date: str) -> str:
+    """Convert DDMMMYY / DD-MMM-YY / DDMMMYYYY into Angel's DDMMMYYYY format."""
+    cleaned = (expiry_date or "").strip().replace("-", "").upper()
+    for fmt in ("%d%b%Y", "%d%b%y"):
+        try:
+            return datetime.strptime(cleaned, fmt).strftime("%d%b%Y").upper()
+        except ValueError:
+            continue
+    raise ValueError(
+        f"Invalid expiry_date '{expiry_date}'. Expected DDMMMYY or DDMMMYYYY format."
+    )
 
 
 class BrokerData:
@@ -490,7 +520,13 @@ class BrokerData:
         return skipped_symbols + results
 
     def get_history(
-        self, symbol: str, exchange: str, interval: str, start_date: str, end_date: str
+        self,
+        symbol: str,
+        exchange: str,
+        interval: str,
+        start_date: str,
+        end_date: str,
+        include_oi: bool = True,
     ) -> pd.DataFrame:
         """
         Get historical data for given symbol
@@ -577,7 +613,9 @@ class BrokerData:
                 # list means the chunk legitimately has no candles (weekend /
                 # holiday / pre-listing) and is fine to skip.
                 chunk_data = None
+                attempts_used = 0
                 for chunk_attempt in range(4):
+                    attempts_used = chunk_attempt + 1
                     try:
                         response = get_api_response(
                             "/rest/secure/angelbroking/historical/v1/getCandleData",
@@ -589,14 +627,13 @@ class BrokerData:
                         raise
                     except Exception as chunk_error:
                         msg = str(chunk_error).lower()
-                        if "rate limit" in msg and chunk_attempt < 3:
+                        if ("rate limit" in msg or "too many" in msg) and chunk_attempt < 3:
                             backoff = 2.0 * (2**chunk_attempt)
                             _penalize_rate_limit("history", min(4.0, backoff))
                             logger.warning(
                                 f"Rate limit on candle chunk {current_start} to {current_end}; "
-                                f"retrying chunk ({chunk_attempt + 1}/4) in {backoff:.1f}s"
+                                f"retrying chunk ({chunk_attempt + 1}/4) in {min(4.0, backoff):.1f}s"
                             )
-                            time.sleep(backoff)
                             continue
                         logger.error(
                             f"Debug - Error fetching chunk {current_start} to {current_end}: "
@@ -616,14 +653,17 @@ class BrokerData:
                     # signalled a rate limit, otherwise give up on this chunk
                     # (e.g. bad token or genuinely no data for the range).
                     err_msg = response.get("message", "") if isinstance(response, dict) else ""
-                    if ("exceed" in err_msg.lower() or "rate" in err_msg.lower()) and chunk_attempt < 3:
+                    if (
+                        "exceed" in err_msg.lower()
+                        or "rate" in err_msg.lower()
+                        or "too many" in err_msg.lower()
+                    ) and chunk_attempt < 3:
                         backoff = 1.0 * (2**chunk_attempt)
                         _penalize_rate_limit("history", backoff)
                         logger.warning(
                             f"Rate-limit response on candle chunk {current_start} to {current_end}; "
                             f"retrying chunk ({chunk_attempt + 1}/4) in {backoff:.1f}s"
                         )
-                        time.sleep(backoff)
                         continue
                     logger.warning(
                         f"Debug - Error response for chunk {current_start} to {current_end}: "
@@ -641,7 +681,7 @@ class BrokerData:
                     # instead of silently leaving a hole in the series.
                     logger.warning(
                         f"POSSIBLE GAP: could not fetch candle chunk {current_start} to "
-                        f"{current_end} after 4 attempts"
+                        f"{current_end} after {attempts_used} attempts"
                     )
 
                 # Move to next chunk (inter-chunk pacing handled by the shared
@@ -670,8 +710,8 @@ class BrokerData:
                 .reset_index(drop=True)
             )
 
-            # Always fetch OI data for F&O contracts
-            if exchange in ["NFO", "BFO", "CDS", "MCX"]:
+            # Fetch OI data for F&O contracts unless caller opted out (e.g., IV Chart).
+            if include_oi and exchange in ["NFO", "BFO", "CDS", "MCX"]:
                 try:
                     oi_df = self.get_oi_history(symbol, exchange, interval, start_date, end_date)
                     if not oi_df.empty:
@@ -820,6 +860,124 @@ class BrokerData:
             logger.error(f"Debug - Error fetching OI data: {str(e)}")
             # Return empty DataFrame on error
             return pd.DataFrame(columns=["timestamp", "oi"])
+
+    def get_live_option_greeks(
+        self, underlying: str, exchange: str, expiry_date: str
+    ) -> dict:
+        """Fetch live option chain Greeks from Angel One SmartAPI.
+
+        Angel's `/marketData/v1/optionGreek` accepts only `name` and
+        `expirydate` (`DDMMMYYYY`) with no `exchange` parameter. NSE indices
+        (e.g. NIFTY) are supported natively; BSE underlyings (e.g. SENSEX) may
+        return `AB9019` ("No Data Available"), which is surfaced explicitly as
+        `status="unsupported"`.
+
+        Returns:
+            Dict with keys: `status` (`ok` | `unsupported` | `rate_limited` |
+            `auth_error` | `error`), `rows`, `code`, `message`.
+        """
+        angel_expiry = _to_angel_expiry_date(expiry_date)
+        payload = {
+            "name": underlying.strip().upper(),
+            "expirydate": angel_expiry,
+        }
+        try:
+            response = get_api_response(
+                "/rest/secure/angelbroking/marketData/v1/optionGreek",
+                self.auth_token,
+                "POST",
+                payload,
+                max_retries=1,
+            )
+        except BrokerBusyError:
+            raise
+        except Exception as exc:
+            msg = str(exc)
+            lowered = msg.lower()
+            if _is_rate_limit_text(msg):
+                return {
+                    "status": "rate_limited",
+                    "rows": [],
+                    "code": "RATE_LIMIT",
+                    "message": msg,
+                }
+            if "authentication failed" in lowered:
+                return {
+                    "status": "auth_error",
+                    "rows": [],
+                    "code": "AUTH_ERROR",
+                    "message": msg,
+                }
+            return {
+                "status": "error",
+                "rows": [],
+                "code": "EXCEPTION",
+                "message": msg,
+            }
+
+        if not isinstance(response, dict):
+            return {
+                "status": "error",
+                "rows": [],
+                "code": "INVALID_RESPONSE",
+                "message": "Unexpected response format from Angel optionGreek API",
+            }
+
+        error_code = str(response.get("errorcode") or "").strip().upper()
+        message = str(response.get("message") or "").strip()
+        if not response.get("status"):
+            if error_code == "AB9019" or "no data" in message.lower():
+                return {
+                    "status": "unsupported",
+                    "rows": [],
+                    "code": error_code or "AB9019",
+                    "message": message or f"No Greek data available for {underlying} {angel_expiry}",
+                }
+            if _is_rate_limit_text(message):
+                return {
+                    "status": "rate_limited",
+                    "rows": [],
+                    "code": error_code or "RATE_LIMIT",
+                    "message": message or "Angel rate limit exceeded",
+                }
+            return {
+                "status": "error",
+                "rows": [],
+                "code": error_code or "BROKER_ERROR",
+                "message": message or "Angel optionGreek request failed",
+            }
+
+        raw_data = response.get("data") or []
+        if not isinstance(raw_data, list) or not raw_data:
+            return {
+                "status": "unsupported",
+                "rows": [],
+                "code": error_code or "EMPTY_DATA",
+                "message": message or f"No Greek data returned for {underlying} {angel_expiry}",
+            }
+
+        rows = [
+            {
+                "name": item.get("name"),
+                "expiry": item.get("expiry"),
+                "strike": item.get("strikePrice"),
+                "option_type": item.get("optionType"),
+                "iv": item.get("impliedVolatility"),
+                "delta": item.get("delta"),
+                "gamma": item.get("gamma"),
+                "theta": item.get("theta"),
+                "vega": item.get("vega"),
+                "trade_volume": item.get("tradeVolume"),
+            }
+            for item in raw_data
+            if isinstance(item, dict)
+        ]
+        return {
+            "status": "ok",
+            "rows": rows,
+            "code": error_code,
+            "message": message,
+        }
 
     def get_depth(self, symbol: str, exchange: str) -> dict:
         """

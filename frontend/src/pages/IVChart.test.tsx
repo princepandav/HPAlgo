@@ -12,7 +12,7 @@
  * formatter) would label every reading five and a half hours late.
  */
 
-import { act, render, screen, waitFor } from '@testing-library/react'
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { CANDLE_PAIRS } from '@/lib/trading/chartTheme'
 import { useThemeStore } from '@/stores/themeStore'
@@ -111,6 +111,8 @@ const DATA = {
   underlying: 'NIFTY',
   underlying_ltp: 25000,
   atm_strike: 25000,
+  selected_strike: 25000,
+  strikes: [24800, 25000, 25200],
   ce_symbol: 'NIFTY28OCT2525000CE',
   pe_symbol: 'NIFTY28OCT2525000PE',
   interval: '5m',
@@ -131,6 +133,27 @@ const DATA = {
   ],
 }
 
+const NON_ATM_DATA = {
+  ...DATA,
+  selected_strike: 25200,
+  ce_symbol: 'NIFTY28OCT2525200CE',
+  pe_symbol: 'NIFTY28OCT2525200PE',
+  series: [
+    {
+      symbol: 'NIFTY28OCT2525200CE',
+      option_type: 'CE',
+      strike: 25200,
+      iv_data: [point(T0, 15.25), point(T0 + 300, 16.0)],
+    },
+    {
+      symbol: 'NIFTY28OCT2525200PE',
+      option_type: 'PE',
+      strike: 25200,
+      iv_data: [point(T0, 16.5), point(T0 + 300, 17.25)],
+    },
+  ],
+}
+
 /** The chart drawn for one panel, found by the label the page gave it. */
 const chartFor = (label: string) => {
   const found = harness.charts.filter((c) => c.options.ariaLabel === label && c.destroyed === 0)
@@ -140,6 +163,7 @@ const chartFor = (label: string) => {
 beforeEach(() => {
   harness.charts.length = 0
   harness.createChart.mockClear()
+  harness.api.getIVData.mockReset()
   useThemeStore.setState({ mode: 'light', appMode: 'live' })
   harness.api.getIntervals.mockResolvedValue({
     status: 'success',
@@ -237,5 +261,197 @@ describe('IVChart', () => {
       expect(chart.destroyed).toBe(1)
       expect(chart.host.innerHTML).toBe('')
     }
+  })
+
+  it('defaults to ATM and lets the user pick a specific strike and return to ATM', async () => {
+    render(<IVChart />)
+
+    const strikeBtn = await screen.findByRole('combobox', { name: 'Strike' })
+    await waitFor(() => expect(strikeBtn).toHaveTextContent('ATM (25,000)'))
+    expect(harness.api.getIVData).toHaveBeenCalledWith({
+      underlying: 'NIFTY',
+      exchange: 'NFO',
+      expiry_date: '28OCT25',
+      interval: '5m',
+      days: 1,
+    })
+
+    harness.api.getIVData.mockResolvedValueOnce({ status: 'success', data: NON_ATM_DATA })
+    fireEvent.click(strikeBtn)
+    fireEvent.click(await screen.findByRole('option', { name: /25,200/ }))
+
+    await waitFor(() =>
+      expect(harness.api.getIVData).toHaveBeenLastCalledWith({
+        underlying: 'NIFTY',
+        exchange: 'NFO',
+        expiry_date: '28OCT25',
+        interval: '5m',
+        days: 1,
+        strike: 25200,
+      })
+    )
+    const strikeLabel = await screen.findByText('Strike:')
+    expect(strikeLabel.parentElement).toHaveTextContent('Strike: 25,200')
+    expect(screen.getByText('NIFTY28OCT2525200CE')).toBeInTheDocument()
+    expect(strikeBtn).toHaveTextContent('25,200')
+
+    harness.api.getIVData.mockResolvedValueOnce({ status: 'success', data: DATA })
+    fireEvent.click(strikeBtn)
+    fireEvent.click(await screen.findByRole('option', { name: /ATM \(Auto\)/ }))
+
+    await waitFor(() =>
+      expect(harness.api.getIVData).toHaveBeenLastCalledWith({
+        underlying: 'NIFTY',
+        exchange: 'NFO',
+        expiry_date: '28OCT25',
+        interval: '5m',
+        days: 1,
+      })
+    )
+    await waitFor(() => expect(strikeBtn).toHaveTextContent('ATM (25,000)'))
+  })
+
+  it('resets selected strike to ATM when expiry changes', async () => {
+    harness.api.getExpiries.mockResolvedValue({
+      status: 'success',
+      expiries: ['28-OCT-25', '04-NOV-25'],
+    })
+    render(<IVChart />)
+
+    const strikeBtn = await screen.findByRole('combobox', { name: 'Strike' })
+    await waitFor(() => expect(strikeBtn).toHaveTextContent('ATM (25,000)'))
+
+    harness.api.getIVData.mockResolvedValueOnce({ status: 'success', data: NON_ATM_DATA })
+    fireEvent.click(strikeBtn)
+    fireEvent.click(await screen.findByRole('option', { name: /25,200/ }))
+    await waitFor(() => expect(strikeBtn).toHaveTextContent('25,200'))
+
+    harness.api.getIVData.mockResolvedValueOnce({ status: 'success', data: DATA })
+    const expiryTrigger = screen.getByText('28-OCT-25').closest('button') as HTMLButtonElement
+    fireEvent.click(expiryTrigger)
+    fireEvent.click(await screen.findByRole('option', { name: '04-NOV-25' }))
+
+    await waitFor(() =>
+      expect(harness.api.getIVData).toHaveBeenLastCalledWith({
+        underlying: 'NIFTY',
+        exchange: 'NFO',
+        expiry_date: '04NOV25',
+        interval: '5m',
+        days: 1,
+      })
+    )
+    expect(strikeBtn).toHaveTextContent('ATM (25,000)')
+  })
+
+  it('ignores stale strike responses when switching strikes rapidly', async () => {
+    render(<IVChart />)
+    const strikeBtn = await screen.findByRole('combobox', { name: 'Strike' })
+    await waitFor(() => expect(strikeBtn).toHaveTextContent('ATM (25,000)'))
+
+    let resolveFirst!: (v: unknown) => void
+    let resolveSecond!: (v: unknown) => void
+    harness.api.getIVData
+      .mockReturnValueOnce(new Promise((r) => { resolveFirst = r }))
+      .mockReturnValueOnce(new Promise((r) => { resolveSecond = r }))
+
+    fireEvent.click(strikeBtn)
+    fireEvent.click(await screen.findByRole('option', { name: /24,800/ }))
+
+    fireEvent.click(strikeBtn)
+    fireEvent.click(await screen.findByRole('option', { name: /25,200/ }))
+
+    await act(async () => {
+      resolveSecond({ status: 'success', data: NON_ATM_DATA })
+    })
+    expect(await screen.findByText('NIFTY28OCT2525200CE')).toBeInTheDocument()
+
+    await act(async () => {
+      resolveFirst({
+        status: 'success',
+        data: {
+          ...DATA,
+          selected_strike: 24800,
+          ce_symbol: 'NIFTY28OCT2524800CE',
+          pe_symbol: 'NIFTY28OCT2524800PE',
+        },
+      })
+    })
+    expect(screen.getByText('NIFTY28OCT2525200CE')).toBeInTheDocument()
+    expect(screen.queryByText('NIFTY28OCT2524800CE')).not.toBeInTheDocument()
+  })
+
+  it('switches forward mode between Parity and Underlying and displays forward source', async () => {
+    render(<IVChart />)
+    const forwardSelect = await screen.findByRole('combobox', { name: 'Forward source' })
+    await waitFor(() => expect(forwardSelect).toHaveTextContent('Parity'))
+    expect(harness.api.getIVData).toHaveBeenCalledWith({
+      underlying: 'NIFTY',
+      exchange: 'NFO',
+      expiry_date: '28OCT25',
+      interval: '5m',
+      days: 1,
+    })
+
+    harness.api.getIVData.mockResolvedValueOnce({
+      status: 'success',
+      data: {
+        ...DATA,
+        forward_mode: 'underlying',
+        series: DATA.series.map((s) => ({
+          ...s,
+          iv_data: s.iv_data.map((pt) => ({
+            ...pt,
+            forward_price: 25000,
+            forward_source: 'underlying',
+          })),
+        })),
+      },
+    })
+    fireEvent.click(forwardSelect)
+    fireEvent.click(await screen.findByRole('option', { name: 'Underlying' }))
+
+    await waitFor(() =>
+      expect(harness.api.getIVData).toHaveBeenLastCalledWith({
+        underlying: 'NIFTY',
+        exchange: 'NFO',
+        expiry_date: '28OCT25',
+        interval: '5m',
+        days: 1,
+        forward_mode: 'underlying',
+      })
+    )
+    const fwdLabel = await screen.findByText('Fwd:')
+    expect(fwdLabel.parentElement).toHaveTextContent('Fwd: 25,000.00 (Underlying)')
+
+    harness.api.getIVData.mockResolvedValueOnce({
+      status: 'success',
+      data: {
+        ...DATA,
+        forward_mode: 'parity',
+        series: DATA.series.map((s) => ({
+          ...s,
+          iv_data: s.iv_data.map((pt) => ({
+            ...pt,
+            forward_price: 25060,
+            forward_source: 'atm_pair',
+          })),
+        })),
+      },
+    })
+    fireEvent.click(forwardSelect)
+    fireEvent.click(await screen.findByRole('option', { name: 'Parity' }))
+
+    await waitFor(() =>
+      expect(harness.api.getIVData).toHaveBeenLastCalledWith({
+        underlying: 'NIFTY',
+        exchange: 'NFO',
+        expiry_date: '28OCT25',
+        interval: '5m',
+        days: 1,
+      })
+    )
+    await waitFor(() =>
+      expect(screen.getByText('Fwd:').parentElement).toHaveTextContent('Fwd: 25,060.00 (ATM Pair)')
+    )
   })
 })

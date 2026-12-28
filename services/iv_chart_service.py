@@ -9,6 +9,7 @@ Returns IV time series suitable for charting.
 
 from bisect import bisect_left
 from datetime import date, datetime, timedelta
+import math
 from statistics import median
 
 import pandas as pd
@@ -63,6 +64,10 @@ BSE_INDEX_SYMBOLS = {"SENSEX", "BANKEX", "SENSEX50"}
 
 # forward_source of a candle priced at a ratio taken from other candles' pairs.
 CARRIED_RATIO = "carried_ratio"
+# Supported forward_mode values for IV and Greeks calculation.
+FORWARD_MODE_PARITY = "parity"
+FORWARD_MODE_UNDERLYING = "underlying"
+VALID_FORWARD_MODES = (FORWARD_MODE_PARITY, FORWARD_MODE_UNDERLYING)
 # A carried ratio is the median of this many pairs, so one pair that the
 # underlying vouches for but that is still off cannot set it.
 PAIRS_IN_A_CARRIED_RATIO = 5
@@ -148,6 +153,97 @@ def _convert_timestamp_to_ist(df):
         return None
 
 
+def _resolve_selected_strike(
+    available_strikes,
+    atm_strike,
+    requested_strike,
+    base_symbol,
+    expiry_date,
+    options_exchange,
+):
+    """
+    Resolve the requested strike against available strikes, defaulting to ATM.
+
+    Returns:
+        Tuple of (selected_strike, error_response_or_none).
+    """
+    if requested_strike is None:
+        return atm_strike, None
+
+    if (
+        isinstance(requested_strike, bool)
+        or not isinstance(requested_strike, (int, float))
+        or not math.isfinite(float(requested_strike))
+        or float(requested_strike) <= 0
+    ):
+        return None, (
+            False,
+            {"status": "error", "message": "strike must be a positive finite number"},
+            400,
+        )
+
+    target = float(requested_strike)
+    matched = next(
+        (s for s in available_strikes if abs(float(s) - target) < 1e-6),
+        None,
+    )
+    if matched is None:
+        return None, (
+            False,
+            {
+                "status": "error",
+                "message": (
+                    f"Strike {target:g} is not available for "
+                    f"{base_symbol} {expiry_date} on {options_exchange}"
+                ),
+            },
+            400,
+        )
+    return matched, None
+
+
+def _normalize_forward_mode(forward_mode):
+    """
+    Validate forward_mode, defaulting omitted/empty values to 'parity'.
+
+    Returns:
+        Tuple of (normalized_mode, error_response_or_none).
+    """
+    if forward_mode is None or forward_mode == "":
+        return FORWARD_MODE_PARITY, None
+    if not isinstance(forward_mode, str):
+        return None, (
+            False,
+            {"status": "error", "message": "forward_mode must be 'parity' or 'underlying'"},
+            400,
+        )
+    mode = forward_mode.strip().lower()
+    if mode not in VALID_FORWARD_MODES:
+        return None, (
+            False,
+            {"status": "error", "message": "forward_mode must be 'parity' or 'underlying'"},
+            400,
+        )
+    return mode, None
+
+
+def _parse_option_history(success: bool, resp: dict) -> pd.DataFrame | None:
+    """Convert an option history response dict to an IST-indexed DataFrame, or None."""
+    if not success:
+        return None
+    df = pd.DataFrame(resp.get("data", []))
+    return None if df.empty else _convert_timestamp_to_ist(df)
+
+
+def _underlying_forwards(df_underlying: pd.DataFrame) -> pd.DataFrame:
+    """Return a forwards DataFrame using the underlying close on every candle."""
+    closes = df_underlying["close"].astype(float)
+    return pd.DataFrame(
+        {"price": closes.values, "source": [UNDERLYING] * len(closes)},
+        index=closes.index,
+    )
+
+
 def get_iv_chart_data(
     underlying,
     exchange,
@@ -155,9 +251,16 @@ def get_iv_chart_data(
     interval,
     api_key,
     days=1,
+    strike=None,
+    forward_mode=None,
 ):
     """
-    Calculate intraday IV time series for ATM CE and PE options.
+    Calculate intraday IV time series for ATM (or selected strike) CE and PE options.
+
+    In 'parity' mode (default), Black-76 forwards are derived from the ATM
+    CE+PE pair (fetching the ATM pair separately when a non-ATM strike is
+    selected). In 'underlying' mode, the underlying close is used directly with
+    no extra broker history calls.
 
     Args:
         underlying: Underlying symbol (e.g., "NIFTY", "BANKNIFTY")
@@ -166,6 +269,8 @@ def get_iv_chart_data(
         interval: Candle interval (e.g., "5m", "1m", "15m")
         api_key: OpenAlgo API key
         days: Number of days of history to load (default 1)
+        strike: Optional strike price to fetch instead of ATM (default None = ATM)
+        forward_mode: Optional forward mode ('parity' or 'underlying'; default 'parity')
 
     Returns:
         Tuple of (success, response_dict, status_code)
@@ -183,6 +288,10 @@ def get_iv_chart_data(
         )
 
     try:
+        resolved_forward_mode, mode_err = _normalize_forward_mode(forward_mode)
+        if mode_err is not None:
+            return mode_err
+
         ist = pytz.timezone("Asia/Kolkata")
         # Generous calendar window; the returned IV series is post-filtered
         # to the last N distinct trading dates that actually have data.
@@ -257,12 +366,40 @@ def get_iv_chart_data(
         if atm_strike is None:
             return False, {"status": "error", "message": "Could not determine ATM strike"}, 400
 
+        selected_strike, strike_err = _resolve_selected_strike(
+            available_strikes=available_strikes,
+            atm_strike=atm_strike,
+            requested_strike=strike,
+            base_symbol=base_symbol,
+            expiry_date=expiry_date,
+            options_exchange=options_exchange,
+        )
+        if strike_err is not None:
+            return strike_err
+
+        sorted_strikes = sorted(float(s) for s in available_strikes)
+        is_non_atm = abs(float(selected_strike) - float(atm_strike)) >= 1e-6
+
         _build_sym = construct_crypto_option_symbol if exchange.upper() in CRYPTO_EXCHANGES else construct_option_symbol
-        ce_symbol = _build_sym(base_symbol, expiry_date.upper(), atm_strike, "CE")
-        pe_symbol = _build_sym(base_symbol, expiry_date.upper(), atm_strike, "PE")
+        ce_symbol = _build_sym(base_symbol, expiry_date.upper(), selected_strike, "CE")
+        pe_symbol = _build_sym(base_symbol, expiry_date.upper(), selected_strike, "PE")
+        atm_ce_symbol = (
+            _build_sym(base_symbol, expiry_date.upper(), atm_strike, "CE")
+            if is_non_atm
+            else ce_symbol
+        )
+        atm_pe_symbol = (
+            _build_sym(base_symbol, expiry_date.upper(), atm_strike, "PE")
+            if is_non_atm
+            else pe_symbol
+        )
 
         # Step 4: Parse option symbols to get expiry datetime
         _, expiry_dt, strike, _ = parse_option_symbol(ce_symbol, options_exchange)
+        if is_non_atm:
+            _, _, atm_strike_parsed, _ = parse_option_symbol(atm_ce_symbol, options_exchange)
+        else:
+            atm_strike_parsed = strike
 
         # Step 5: Get interest rate
         interest_rate_pct = DEFAULT_INTEREST_RATES.get(options_exchange, 0)
@@ -279,6 +416,7 @@ def get_iv_chart_data(
             start_date=start_date_str,
             end_date=end_date_str,
             api_key=api_key,
+            include_oi=False,
         )
 
         success_ce, resp_ce, _ = get_history(
@@ -288,6 +426,7 @@ def get_iv_chart_data(
             start_date=start_date_str,
             end_date=end_date_str,
             api_key=api_key,
+            include_oi=False,
         )
 
         success_pe, resp_pe, _ = get_history(
@@ -297,7 +436,31 @@ def get_iv_chart_data(
             start_date=start_date_str,
             end_date=end_date_str,
             api_key=api_key,
+            include_oi=False,
         )
+
+        # Option B: in parity mode, non-ATM strikes use the ATM pair's forward
+        # so illiquid wing quotes cannot distort the implied forward.
+        need_atm_pair = resolved_forward_mode == FORWARD_MODE_PARITY and is_non_atm
+        if need_atm_pair:
+            success_atm_ce, resp_atm_ce, _ = get_history(
+                symbol=atm_ce_symbol,
+                exchange=options_exchange,
+                interval=interval,
+                start_date=start_date_str,
+                end_date=end_date_str,
+                api_key=api_key,
+                include_oi=False,
+            )
+            success_atm_pe, resp_atm_pe, _ = get_history(
+                symbol=atm_pe_symbol,
+                exchange=options_exchange,
+                interval=interval,
+                start_date=start_date_str,
+                end_date=end_date_str,
+                api_key=api_key,
+                include_oi=False,
+            )
 
         if not success_u:
             return (
@@ -308,9 +471,6 @@ def get_iv_chart_data(
 
         # Step 7: Convert to DataFrames and align timestamps
         df_underlying = pd.DataFrame(resp_u.get("data", []))
-        df_ce = pd.DataFrame(resp_ce.get("data", [])) if success_ce else pd.DataFrame()
-        df_pe = pd.DataFrame(resp_pe.get("data", [])) if success_pe else pd.DataFrame()
-
         if df_underlying.empty:
             return False, {"status": "error", "message": "No underlying history data available for today"}, 404
 
@@ -322,9 +482,18 @@ def get_iv_chart_data(
         series_results = []
 
         # Step 8: Calculate IV for CE and PE
-        df_ce = None if df_ce.empty else _convert_timestamp_to_ist(df_ce)
-        df_pe = None if df_pe.empty else _convert_timestamp_to_ist(df_pe)
-        forwards = _forwards_by_candle(df_ce, df_pe, df_underlying, strike, expiry_dt)
+        df_ce = _parse_option_history(success_ce, resp_ce)
+        df_pe = _parse_option_history(success_pe, resp_pe)
+        if resolved_forward_mode == FORWARD_MODE_UNDERLYING:
+            forwards = _underlying_forwards(df_underlying)
+        elif need_atm_pair:
+            df_atm_ce = _parse_option_history(success_atm_ce, resp_atm_ce)
+            df_atm_pe = _parse_option_history(success_atm_pe, resp_atm_pe)
+            forwards = _forwards_by_candle(
+                df_atm_ce, df_atm_pe, df_underlying, atm_strike_parsed, expiry_dt
+            )
+        else:
+            forwards = _forwards_by_candle(df_ce, df_pe, df_underlying, strike, expiry_dt)
         for option_type, symbol, df_option in (("CE", ce_symbol, df_ce), ("PE", pe_symbol, df_pe)):
             if df_option is None:
                 continue
@@ -366,6 +535,9 @@ def get_iv_chart_data(
                     "underlying": base_symbol,
                     "underlying_ltp": underlying_ltp,
                     "atm_strike": atm_strike,
+                    "selected_strike": selected_strike,
+                    "forward_mode": resolved_forward_mode,
+                    "strikes": sorted_strikes,
                     "ce_symbol": ce_symbol,
                     "pe_symbol": pe_symbol,
                     "interval": interval,
@@ -613,15 +785,16 @@ def _calculate_iv_series(df_option, df_underlying, strike, expiry_dt, flag, inte
     return iv_data
 
 
-def get_default_symbols(underlying, exchange, expiry_date, api_key):
+def get_default_symbols(underlying, exchange, expiry_date, api_key, strike=None):
     """
-    Get ATM CE and PE symbol names for display.
+    Get ATM (or selected strike) CE and PE symbol names for display.
 
     Args:
         underlying: Underlying symbol (e.g., "NIFTY")
         exchange: Exchange (e.g., "NSE_INDEX")
         expiry_date: Expiry in DDMMMYY format
         api_key: OpenAlgo API key
+        strike: Optional strike price to resolve instead of ATM (default None = ATM)
 
     Returns:
         Tuple of (success, response_dict, status_code)
@@ -687,8 +860,21 @@ def get_default_symbols(underlying, exchange, expiry_date, api_key):
         if atm_strike is None:
             return False, {"status": "error", "message": "Could not determine ATM strike"}, 400
 
-        ce_symbol = _build_sym(base_symbol, expiry_date.upper(), atm_strike, "CE")
-        pe_symbol = _build_sym(base_symbol, expiry_date.upper(), atm_strike, "PE")
+        selected_strike, strike_err = _resolve_selected_strike(
+            available_strikes=available_strikes,
+            atm_strike=atm_strike,
+            requested_strike=strike,
+            base_symbol=base_symbol,
+            expiry_date=expiry_date,
+            options_exchange=options_exchange,
+        )
+        if strike_err is not None:
+            return strike_err
+
+        sorted_strikes = sorted(float(s) for s in available_strikes)
+
+        ce_symbol = _build_sym(base_symbol, expiry_date.upper(), selected_strike, "CE")
+        pe_symbol = _build_sym(base_symbol, expiry_date.upper(), selected_strike, "PE")
 
         return (
             True,
@@ -698,6 +884,8 @@ def get_default_symbols(underlying, exchange, expiry_date, api_key):
                     "ce_symbol": ce_symbol,
                     "pe_symbol": pe_symbol,
                     "atm_strike": atm_strike,
+                    "selected_strike": selected_strike,
+                    "strikes": sorted_strikes,
                     "exchange": options_exchange,
                     "underlying_ltp": underlying_ltp,
                 },

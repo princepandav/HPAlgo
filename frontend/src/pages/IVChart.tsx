@@ -1,6 +1,7 @@
 /**
- * Option Greeks: the ATM call's and put's IV, Delta, Theta, Vega and Gamma over
- * the session, one tab per metric, the call beside the put.
+ * Option Greeks: the ATM (or selected strike) call's and put's IV, Delta,
+ * Theta, Vega and Gamma over the session, one tab per metric, the call beside
+ * the put.
  *
  * Drawn by openalgo-charts, the engine /trading uses, driven the way the other
  * read-only charts drive it (`BacktestChart`, `CandleViz`): `createChart` on a
@@ -18,7 +19,7 @@
 import { Check, ChevronDown } from 'lucide-react'
 import { type Chart, createChart, type SeriesApi } from 'openalgo-charts'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { type IVChartData, ivChartApi } from '@/api/iv-chart'
+import { type IVChartData, type IVChartForwardMode, ivChartApi } from '@/api/iv-chart'
 import {
   TOOL_COMBOBOX,
   TOOL_COMBOBOX_VALUE,
@@ -146,9 +147,13 @@ export default function IVChart() {
   )
   const [expiries, setExpiries] = useState<string[]>([])
   const [selectedExpiry, setSelectedExpiry] = useState('')
+  const [strikes, setStrikes] = useState<number[]>([])
+  const [selectedStrike, setSelectedStrike] = useState<number | null>(null)
+  const [strikeOpen, setStrikeOpen] = useState(false)
   const [intervals, setIntervals] = useState<string[]>([])
   const [selectedInterval, setSelectedInterval] = useState('5m')
   const [selectedDays, setSelectedDays] = useState('1')
+  const [forwardMode, setForwardMode] = useState<IVChartForwardMode>('parity')
   const [chartData, setChartData] = useState<IVChartData | null>(null)
 
   // Re-sync exchange when broker capabilities load asynchronously
@@ -162,6 +167,7 @@ export default function IVChart() {
   const containerRefs = useRef<Map<string, HTMLDivElement>>(new Map())
   const chartsRef = useRef<Map<string, ChartInstance>>(new Map())
   const chartDataRef = useRef<IVChartData | null>(null)
+  const loadSeqRef = useRef(0)
 
   // Send NFO/BFO directly — backend resolves correct exchange for index vs stock
 
@@ -305,8 +311,13 @@ export default function IVChart() {
     setSelectedUnderlying(defaults[0] || '')
     setExpiries([])
     setSelectedExpiry('')
+    setStrikes([])
+    setSelectedStrike(null)
+    setStrikeOpen(false)
     setChartData(null)
     chartDataRef.current = null
+    loadSeqRef.current += 1
+    setIsLoading(false)
 
     let cancelled = false
     const fetchUnderlyings = async () => {
@@ -334,8 +345,13 @@ export default function IVChart() {
     if (!selectedUnderlying) return
     setExpiries([])
     setSelectedExpiry('')
+    setStrikes([])
+    setSelectedStrike(null)
+    setStrikeOpen(false)
     setChartData(null)
     chartDataRef.current = null
+    loadSeqRef.current += 1
+    setIsLoading(false)
 
     let cancelled = false
     const fetchExpiries = async () => {
@@ -360,10 +376,21 @@ export default function IVChart() {
     }
   }, [selectedUnderlying, selectedExchange])
 
+  const handleExpiryChange = useCallback((expiry: string) => {
+    setSelectedExpiry(expiry)
+    setStrikes([])
+    setSelectedStrike(null)
+    setStrikeOpen(false)
+    setChartData(null)
+    chartDataRef.current = null
+    loadSeqRef.current += 1
+  }, [])
+
   // ── Load IV + Greeks data ───────────────────────────────────────
 
   const loadData = useCallback(async () => {
     if (!selectedExpiry) return
+    const reqId = ++loadSeqRef.current
     setIsLoading(true)
     try {
       const res = await ivChartApi.getIVData({
@@ -372,18 +399,25 @@ export default function IVChart() {
         expiry_date: convertExpiryForAPI(selectedExpiry),
         interval: selectedInterval,
         days: parseInt(selectedDays, 10),
+        ...(selectedStrike !== null ? { strike: selectedStrike } : {}),
+        ...(forwardMode !== 'parity' ? { forward_mode: forwardMode } : {}),
       })
+      if (reqId !== loadSeqRef.current) return
       if (res.status === 'success' && res.data) {
         chartDataRef.current = res.data
         setChartData(res.data)
+        if (Array.isArray(res.data.strikes) && res.data.strikes.length > 0) {
+          setStrikes(res.data.strikes)
+        }
         updateAllCharts(res.data)
       } else {
         showToast.error(res.message || 'Failed to load data', 'positions')
       }
     } catch (error) {
+      if (reqId !== loadSeqRef.current) return
       showToast.error(serverSentence(error, 'Failed to fetch data'), 'positions')
     } finally {
-      setIsLoading(false)
+      if (reqId === loadSeqRef.current) setIsLoading(false)
     }
   }, [
     selectedExpiry,
@@ -391,6 +425,8 @@ export default function IVChart() {
     selectedDays,
     selectedUnderlying,
     selectedExchange,
+    selectedStrike,
+    forwardMode,
     updateAllCharts,
   ])
 
@@ -423,6 +459,44 @@ export default function IVChart() {
     if (v === null) return '--'
     return METRIC_CONFIG[metric].formatter(v)
   }
+
+  const getLatestForwardLabel = (): string | null => {
+    if (!chartData) return null
+    for (const s of chartData.series) {
+      for (let i = s.iv_data.length - 1; i >= 0; i -= 1) {
+        const pt = s.iv_data[i]
+        if (pt.forward_price !== undefined) {
+          const sourceLabel =
+            pt.forward_source === 'atm_pair'
+              ? 'ATM Pair'
+              : pt.forward_source === 'carried_ratio'
+                ? 'Carried'
+                : 'Underlying'
+          return `${formatIndian(pt.forward_price, 2)} (${sourceLabel})`
+        }
+      }
+    }
+    return null
+  }
+  const latestForwardLabel = getLatestForwardLabel()
+
+  const activeStrike = chartData?.selected_strike ?? chartData?.atm_strike
+  const isNonAtm =
+    chartData !== null &&
+    activeStrike !== undefined &&
+    Math.abs(activeStrike - chartData.atm_strike) >= 1e-6
+  const isSelectedAtm =
+    chartData !== null &&
+    selectedStrike !== null &&
+    Math.abs(selectedStrike - chartData.atm_strike) < 1e-6
+  const strikeButtonLabel =
+    selectedStrike === null
+      ? chartData
+        ? `ATM (${formatStrike(chartData.atm_strike)})`
+        : 'ATM'
+      : isSelectedAtm
+        ? `${formatStrike(selectedStrike)} (ATM)`
+        : formatStrike(selectedStrike)
 
   // ── Render ──────────────────────────────────────────────────────
 
@@ -485,7 +559,7 @@ export default function IVChart() {
               </PopoverContent>
             </Popover>
 
-            <Select value={selectedExpiry} onValueChange={setSelectedExpiry}>
+            <Select value={selectedExpiry} onValueChange={handleExpiryChange}>
               <SelectTrigger className={cn('w-34', TOOL_SELECT)}>
                 <SelectValue placeholder="Expiry" />
               </SelectTrigger>
@@ -497,6 +571,66 @@ export default function IVChart() {
                 ))}
               </SelectContent>
             </Select>
+
+            <Popover open={strikeOpen} onOpenChange={setStrikeOpen}>
+              <PopoverTrigger asChild>
+                <Button
+                  variant="outline"
+                  role="combobox"
+                  aria-label="Strike"
+                  aria-expanded={strikeOpen}
+                  disabled={strikes.length === 0}
+                  className={cn('w-38', TOOL_COMBOBOX)}
+                >
+                  <span className={TOOL_COMBOBOX_VALUE}>{strikeButtonLabel}</span>
+                  <ChevronDown className="text-text-3 size-4 shrink-0" />
+                </Button>
+              </PopoverTrigger>
+              <PopoverContent className="w-44 p-0" align="start">
+                <Command>
+                  <CommandInput placeholder="Search strike..." />
+                  <CommandList>
+                    <CommandEmpty>No strike found</CommandEmpty>
+                    <CommandGroup>
+                      <CommandItem
+                        value="ATM Auto"
+                        onSelect={() => {
+                          setSelectedStrike(null)
+                          setStrikeOpen(false)
+                        }}
+                      >
+                        <Check
+                          className={`mr-2 h-4 w-4 ${selectedStrike === null ? 'opacity-100' : 'opacity-0'}`}
+                        />
+                        ATM (Auto)
+                      </CommandItem>
+                      {strikes.map((s) => {
+                        const isAtm =
+                          chartData !== null && Math.abs(s - chartData.atm_strike) < 1e-6
+                        const isSelected =
+                          selectedStrike !== null && Math.abs(s - selectedStrike) < 1e-6
+                        return (
+                          <CommandItem
+                            key={s}
+                            value={`${s} ${formatStrike(s)}`}
+                            onSelect={() => {
+                              setSelectedStrike(s)
+                              setStrikeOpen(false)
+                            }}
+                          >
+                            <Check
+                              className={`mr-2 h-4 w-4 ${isSelected ? 'opacity-100' : 'opacity-0'}`}
+                            />
+                            <span className="font-mono">{formatStrike(s)}</span>
+                            {isAtm && <span className="text-text-3 ml-auto text-xs">ATM</span>}
+                          </CommandItem>
+                        )
+                      })}
+                    </CommandGroup>
+                  </CommandList>
+                </Command>
+              </PopoverContent>
+            </Popover>
           </>
         }
         actions={
@@ -530,6 +664,22 @@ export default function IVChart() {
             ))}
           </SelectContent>
         </Select>
+
+        <Select
+          value={forwardMode}
+          onValueChange={(value) => setForwardMode(value as IVChartForwardMode)}
+        >
+          <SelectTrigger
+            aria-label="Forward source"
+            className={cn('w-30', TOOL_SELECT, 'max-md:w-auto max-md:min-w-28')}
+          >
+            <SelectValue placeholder="Forward" />
+          </SelectTrigger>
+          <SelectContent>
+            <SelectItem value="parity">Parity</SelectItem>
+            <SelectItem value="underlying">Underlying</SelectItem>
+          </SelectContent>
+        </Select>
       </ToolControlBand>
 
       {/* Metric tabs, with the info bar at their right from 1280 up and on its own row below that */}
@@ -547,6 +697,12 @@ export default function IVChart() {
         {/* Info bar */}
         {chartData && (
           <div className="border-line text-text-2 flex flex-wrap items-center gap-x-4 gap-y-1 border-t px-3 py-2 text-xs leading-4 [--tw-border-style:var(--rule-style)] xl:justify-end xl:border-t-0 xl:px-0 xl:py-1">
+            {isNonAtm && activeStrike !== undefined && (
+              <div>
+                <span className="text-text-3">Strike: </span>
+                <span className="text-foreground font-mono">{formatStrike(activeStrike)}</span>
+              </div>
+            )}
             <div>
               <span className="text-text-3">ATM Strike: </span>
               <span className="text-foreground font-mono">
@@ -559,6 +715,12 @@ export default function IVChart() {
                 {formatIndian(chartData.underlying_ltp, 2)}
               </span>
             </div>
+            {latestForwardLabel && (
+              <div>
+                <span className="text-text-3">Fwd: </span>
+                <span className="text-foreground font-mono">{latestForwardLabel}</span>
+              </div>
+            )}
             <div className="flex min-w-0 items-center gap-1.5">
               <span className="bg-profit inline-block size-1.5 shrink-0 rounded-full" />
               <span className="text-text-3">CE: </span>
